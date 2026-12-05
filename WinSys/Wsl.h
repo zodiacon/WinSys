@@ -28,6 +28,9 @@ namespace WinSys {
 		uint64_t StartTicks{ 0 };	// clock ticks after the (VM's) boot
 		uint64_t VirtualBytes{ 0 }, ResidentBytes{ 0 };
 		std::wstring CommandLine;	// its arguments separated by spaces (the first 512 bytes); empty for a zombie
+		int32_t Priority{ 0 }, Nice{ 0 };	// the kernel's priority (20 for nice 0; negative for real time), nice -20 to 19
+		uint32_t Processor{ 0 };	// the processor it last ran on
+		uint32_t Policy{ 0 };	// the scheduling policy (SCHED_OTHER 0, FIFO 1, RR 2, BATCH 3, IDLE 5, DEADLINE 6)
 
 		// the process's start as a Windows FILETIME, from the frame's uptime and the time it was read
 		[[nodiscard]] int64_t StartTime(double uptimeSeconds, int64_t readTime, uint32_t clockTicks) const;
@@ -40,6 +43,71 @@ namespace WinSys {
 		wchar_t State{ L'?' };
 		uint64_t UserTicks{ 0 }, SystemTicks{ 0 };
 		uint64_t StartTicks{ 0 };
+		// in WslDetails::Threads only (a frame's threads leave them as they are)
+		int32_t Priority{ 0 }, Nice{ 0 };
+		uint32_t Processor{ 0 }, Policy{ 0 };
+		std::wstring WaitChannel;	// the kernel function it waits in (root only: empty for others, and while it runs)
+	};
+
+	// a mapping of a process's address space, a line of /proc/<pid>/maps
+	struct WslMapping {
+		uint64_t Start{ 0 }, End{ 0 };
+		std::wstring Protection;	// "r-xp": read, write, execute, p(rivate) or s(hared)
+		uint64_t Offset{ 0 };		// in the file
+		uint64_t Inode{ 0 };		// 0: not a file's
+		std::wstring Device;		// "08:30"
+		std::wstring Path;			// a file's, "[heap]", "[stack]", "[vdso]"..., or empty (anonymous); " (deleted)" cut
+		bool Deleted{ false };		// the file was deleted (or replaced) since it was mapped
+	};
+
+	// a file mapped in a process (its mappings, from /proc/<pid>/maps, together): an executable, a shared library, a
+	// locale or font file
+	struct WslModule {
+		std::wstring Path;
+		uint64_t Base{ 0 }, End{ 0 };	// the lowest mapping's start and the highest's end
+		uint64_t MappedBytes{ 0 };		// its mappings' sizes added up (less than End - Base: gaps, other mappings)
+		uint32_t Mappings{ 0 };
+		uint64_t Inode{ 0 };
+		bool Executable{ false };		// a mapping has execute access: code, not data
+		bool Deleted{ false };
+	};
+
+	enum class WslFileType { File, Device, Socket, Pipe, AnonInode, Other };
+
+	// an open file descriptor of a process, from ls -l /proc/<pid>/fd and its /proc/<pid>/fdinfo
+	struct WslFileDescriptor {
+		uint32_t Fd{ 0 };
+		std::wstring Target;		// the link's: a path, "socket:[12345]", "pipe:[678]", "anon_inode:[eventfd]"...
+		WslFileType Type{ WslFileType::Other };
+		uint64_t Inode{ 0 };		// a socket's or a pipe's (in its brackets)
+		bool HasInfo{ false };		// its fdinfo was read (Position and Flags)
+		uint64_t Position{ 0 };
+		uint32_t Flags{ 0 };		// O_* (octal in fdinfo): the access mode in the low bits
+	};
+
+	// what a details request asks for (WslProcessMonitor::Request)
+	enum class WslDetailKind : uint32_t {
+		None = 0,
+		Maps = 1,		// /proc/<pid>/maps: WslDetails::Mappings, and Modules()
+		Files = 2,		// the file descriptors
+		Threads = 4,	// the threads, with their priority, processor and wait channel
+	};
+	DEFINE_ENUM_FLAG_OPERATORS(WslDetailKind);
+
+	// a part of WslDetails: read, not allowed (another user's process when the helper isn't root), or the process exited
+	enum class WslAccess { Ok, Denied, Gone };
+
+	// one process's details, answered with the frame that asked for them
+	struct WslDetails {
+		uint32_t Pid{ 0 };
+		WslDetailKind Kinds{ WslDetailKind::None };	// the parts answered
+		WslAccess MapsAccess{ WslAccess::Ok }, FilesAccess{ WslAccess::Ok }, ThreadsAccess{ WslAccess::Ok };
+		std::vector<WslMapping> Mappings;
+		std::vector<WslFileDescriptor> Files;	// by descriptor
+		std::vector<WslThread> Threads;			// by TID
+
+		// the mapped files (the mappings with an inode, by path), by base address
+		[[nodiscard]] std::vector<WslModule> GetModules() const;
 	};
 
 	// what the helper says once, when it starts
@@ -59,6 +127,8 @@ namespace WinSys {
 		// the processes' threads, when the request asked for them (HasThreads)
 		bool HasThreads{ false };
 		std::vector<WslThread> Threads;
+		// a process's details, when the request asked for them
+		std::optional<WslDetails> Details;
 	};
 
 	//
@@ -67,7 +137,10 @@ namespace WinSys {
 	// "#R"), then a frame for every line it reads ("#F" uptime, /proc/stat's cpu line, MemTotal and MemAvailable; "#S"
 	// every /proc/<pid>/stat; "#U" every Uid line of /proc/<pid>/status, by grep -H; "#C" every cmdline by head -c 512,
 	// with head's "==> file <==" headers and the NULs made spaces; for a request line "t", "#T" and every
-	// /proc/<pid>/task/<tid>/stat by head -n 1, with its headers; "#E"). It ends when its input closes.
+	// /proc/<pid>/task/<tid>/stat by head -n 1, with its headers; for a request line naming a process's details, "#M <pid>"
+	// and its maps, "#D <pid>", ls -l of its fd folder, "#I" and the first two lines of every fdinfo by head, "#H <pid>"
+	// and head -n 1 of every task's stat and wchan, with the headers, a part that can't be read ending in "#A" (not
+	// allowed) or "#G" (gone); "#E"). A request line is "<t or -> <m, f and h, or -> <pid>". It ends when its input closes.
 	//
 	struct WslProtocol final {
 		// the script for /bin/sh -c: one line without double quotes, so it goes through wsl.exe's command line as one
@@ -80,8 +153,21 @@ namespace WinSys {
 		[[nodiscard]] static std::optional<WslFrame> ParseFrame(std::string_view text, WslSystem const& system);
 		// a /proc/<pid>/stat line; nothing if it isn't one
 		[[nodiscard]] static std::optional<WslProcess> ParseStat(std::string_view line, uint32_t pageSize);
+		// a /proc/<pid>/maps line; nothing if it isn't one
+		[[nodiscard]] static std::optional<WslMapping> ParseMapping(std::string_view line);
+		// a line of ls -l /proc/<pid>/fd ("lrwx------ 1 root root 64 Dec  5 17:17 3 -> socket:[10449]"; GNU's or
+		// busybox's); nothing if it isn't one ("total 0")
+		[[nodiscard]] static std::optional<WslFileDescriptor> ParseFileLine(std::string_view line);
+		// the request line for a frame, with threads or not, and a process's details or not
+		[[nodiscard]] static std::string RequestLine(bool threads, uint32_t pid = 0, WslDetailKind kinds = WslDetailKind::None);
 		// "Running", "Sleeping", "Disk sleep", "Zombie", "Stopped"...
 		[[nodiscard]] static PCWSTR StateName(wchar_t state);
+		// "Normal", "FIFO", "Round Robin", "Batch", "Idle", "Deadline"; the number for others
+		[[nodiscard]] static std::wstring PolicyName(uint32_t policy);
+		// a descriptor's open flags in words: "Read/Write, Append, Non-blocking, Close on exec"
+		[[nodiscard]] static std::wstring FileFlagsText(uint32_t flags);
+		// "File", "Device", "Socket", "Pipe", "Anonymous inode", "Other"
+		[[nodiscard]] static PCWSTR FileTypeName(WslFileType type);
 	};
 
 	//
@@ -111,8 +197,10 @@ namespace WinSys {
 		WslProcessMonitor& operator=(WslProcessMonitor const&) = delete;
 		~WslProcessMonitor();
 
-		// starts the helper; false with the last error if wsl.exe can't start
-		bool Start(std::wstring const& distro);
+		// starts the helper, as the distribution's default user or as root (which reads every process's maps, file
+		// descriptors and wait channels; the default user only its own processes'); false with the last error if wsl.exe
+		// can't start
+		bool Start(std::wstring const& distro, bool asRoot = false);
 		void Stop();
 		// the helper runs (wsl.exe hasn't exited: the distribution shutting down ends it)
 		[[nodiscard]] bool IsRunning() const;
@@ -121,8 +209,8 @@ namespace WinSys {
 		}
 		// the start's constants and users; nothing until the helper said them
 		[[nodiscard]] std::optional<WslSystem> GetSystem() const;
-		// asks the helper for a frame, with the processes' threads or not
-		void Request(bool threads = false);
+		// asks the helper for a frame, with the processes' threads or not, and a process's details (WslFrame::Details)
+		void Request(bool threads = false, uint32_t pid = 0, WslDetailKind kinds = WslDetailKind::None);
 		// the last frame that arrived since the last call; nothing if none did
 		[[nodiscard]] std::optional<WslFrame> TakeFrame();
 

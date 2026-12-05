@@ -36,6 +36,59 @@ namespace WinSys {
 			return value;
 		}
 
+		int64_t ToSigned(std::string_view text) {
+			if (text.starts_with('-'))
+				return -(int64_t)ToNumber(text.substr(1));
+			return (int64_t)ToNumber(text);
+		}
+
+		uint64_t FromHex(std::string_view text) {
+			uint64_t value = 0;
+			for (auto ch : text) {
+				int digit = ch >= '0' && ch <= '9' ? ch - '0' : ch >= 'a' && ch <= 'f' ? ch - 'a' + 10 : ch >= 'A' && ch <= 'F' ? ch - 'A' + 10 : -1;
+				if (digit < 0)
+					break;
+				value = value * 16 + digit;
+			}
+			return value;
+		}
+
+		uint64_t FromOctal(std::string_view text) {
+			uint64_t value = 0;
+			for (auto ch : text) {
+				if (ch < '0' || ch > '7')
+					break;
+				value = value * 8 + (ch - '0');
+			}
+			return value;
+		}
+
+		// head's "==> <file> <==" header: the file; empty if the line isn't one
+		std::string_view HeadFile(std::string_view line) {
+			if (line.starts_with("==> ") && line.ends_with(" <==") && line.size() > 8)
+				return line.substr(4, line.size() - 8);
+			return {};
+		}
+
+		// the number after the last '/' of a path ("/proc/1/fdinfo/12": 12); -1 if it isn't one
+		int64_t LastNumber(std::string_view path) {
+			auto slash = path.rfind('/');
+			auto name = slash == std::string_view::npos ? path : path.substr(slash + 1);
+			if (name.empty() || name.find_first_not_of("0123456789") != std::string_view::npos)
+				return -1;
+			return (int64_t)ToNumber(name);
+		}
+
+		// a thread from its stat line (parsed as a process's)
+		WslThread ThreadOf(WslProcess&& t, uint32_t pid) {
+			WslThread thread{ t.Pid, pid, std::move(t.Name), t.State, t.UserTicks, t.SystemTicks, t.StartTicks };
+			thread.Priority = t.Priority;
+			thread.Nice = t.Nice;
+			thread.Processor = t.Processor;
+			thread.Policy = t.Policy;
+			return thread;
+		}
+
 		// the space separated fields
 		std::vector<std::string_view> Split(std::string_view text) {
 			std::vector<std::string_view> fields;
@@ -148,13 +201,34 @@ namespace WinSys {
 	std::wstring WslProtocol::Script() {
 		return L"echo '#K' $(getconf CLK_TCK 2>/dev/null || echo 100) $(grep -c '^cpu[0-9]' /proc/stat) $(getconf PAGESIZE 2>/dev/null || echo 4096) $$; "
 			L"echo '#P'; cat /etc/passwd 2>/dev/null; echo '#R'; "
-			L"while read -r x; do "
+			L"while read -r x d p; do "
 			L"echo '#F'; cat /proc/uptime; head -n 1 /proc/stat; grep -E '^(MemTotal|MemAvailable):' /proc/meminfo; "
 			L"echo '#S'; cat /proc/[0-9]*/stat 2>/dev/null; "
 			L"echo '#U'; grep -H '^Uid' /proc/[0-9]*/status 2>/dev/null; "
 			L"echo '#C'; head -c 512 /proc/[0-9]*/cmdline 2>/dev/null | tr '\\0' ' '; echo; "
 			L"case $x in t) echo '#T'; head -n 1 /proc/[0-9]*/task/[0-9]*/stat 2>/dev/null;; esac; "
+			// a process's details: /dev/null makes head print its headers when there's one file to read
+			L"case $d in *m*) echo '#M' $p; cat /proc/$p/maps 2>/dev/null || if test -d /proc/$p; then echo '#A'; else echo '#G'; fi;; esac; "
+			L"case $d in *f*) echo '#D' $p; ls -l /proc/$p/fd 2>/dev/null || if test -d /proc/$p; then echo '#A'; else echo '#G'; fi; "
+			L"echo '#I'; head -n 2 /dev/null /proc/$p/fdinfo/[0-9]* 2>/dev/null; echo;; esac; "
+			L"case $d in *h*) echo '#H' $p; if test -d /proc/$p/task; then head -n 1 /dev/null /proc/$p/task/[0-9]*/stat /proc/$p/task/[0-9]*/wchan 2>/dev/null; echo; else echo '#G'; fi;; esac; "
 			L"echo '#E'; done";
+	}
+
+	std::string WslProtocol::RequestLine(bool threads, uint32_t pid, WslDetailKind kinds) {
+		std::string line = threads ? "t " : "- ";
+		std::string letters;
+		if (pid) {
+			if ((kinds & WslDetailKind::Maps) != WslDetailKind::None)
+				letters += 'm';
+			if ((kinds & WslDetailKind::Files) != WslDetailKind::None)
+				letters += 'f';
+			if ((kinds & WslDetailKind::Threads) != WslDetailKind::None)
+				letters += 'h';
+		}
+		if (letters.empty())
+			return line + "- 0\n";
+		return line + letters + ' ' + std::to_string(pid) + '\n';
 	}
 
 	bool WslProtocol::ParseHeader(std::string_view text, WslSystem& system) {
@@ -209,17 +283,143 @@ namespace WinSys {
 		p.StartTicks = ToNumber(f[19]);
 		p.VirtualBytes = ToNumber(f[20]);
 		p.ResidentBytes = ToNumber(f[21]) * pageSize;
+		// priority 18, nice 19, processor 39, policy 41
+		if (f.size() >= 17) {
+			p.Priority = (int32_t)ToSigned(f[15]);
+			p.Nice = (int32_t)ToSigned(f[16]);
+		}
+		if (f.size() >= 39) {
+			p.Processor = (uint32_t)ToNumber(f[36]);
+			p.Policy = (uint32_t)ToNumber(f[38]);
+		}
 		return p;
+	}
+
+	std::optional<WslMapping> WslProtocol::ParseMapping(std::string_view line) {
+		// "start-end perms offset dev inode [path]": the path is the rest after the spaces, and may hold spaces
+		WslMapping m;
+		size_t i = 0;
+		auto next = [&]() -> std::string_view {
+			while (i < line.size() && line[i] == ' ')
+				i++;
+			auto start = i;
+			while (i < line.size() && line[i] != ' ')
+				i++;
+			return line.substr(start, i - start);
+		};
+		auto range = next(), perms = next(), offset = next(), device = next(), inode = next();
+		auto dash = range.find('-');
+		if (dash == std::string_view::npos || dash == 0 || perms.size() != 4 || offset.empty() || device.find(':') == std::string_view::npos
+			|| inode.empty() || inode.find_first_not_of("0123456789") != std::string_view::npos)
+			return {};
+		m.Start = FromHex(range.substr(0, dash));
+		m.End = FromHex(range.substr(dash + 1));
+		if (m.End < m.Start)
+			return {};
+		m.Protection = FromUtf8(perms);
+		m.Offset = FromHex(offset);
+		m.Device = FromUtf8(device);
+		m.Inode = ToNumber(inode);
+		while (i < line.size() && line[i] == ' ')
+			i++;
+		auto path = line.substr(i);
+		if (m.Inode && path.ends_with(" (deleted)")) {
+			m.Deleted = true;
+			path.remove_suffix(10);
+		}
+		m.Path = FromUtf8(path);
+		return m;
+	}
+
+	std::optional<WslFileDescriptor> WslProtocol::ParseFileLine(std::string_view line) {
+		// "lrwx------+ 1 root root 64 Dec  5 17:17 100 -> socket:[10449]": the descriptor is the word before " -> "
+		if (!line.starts_with('l'))
+			return {};
+		auto arrow = line.find(" -> ");
+		if (arrow == std::string_view::npos)
+			return {};
+		auto left = line.substr(0, arrow);
+		auto space = left.find_last_of(' ');
+		if (space == std::string_view::npos)
+			return {};
+		auto fd = LastNumber(left.substr(space + 1));
+		if (fd < 0)
+			return {};
+		WslFileDescriptor d;
+		d.Fd = (uint32_t)fd;
+		auto target = line.substr(arrow + 4);
+		d.Target = FromUtf8(target);
+		auto inode = [&](size_t prefix) {
+			if (target.size() > prefix && target.back() == ']')
+				d.Inode = ToNumber(target.substr(prefix));
+		};
+		if (target.starts_with("socket:[")) {
+			d.Type = WslFileType::Socket;
+			inode(8);
+		}
+		else if (target.starts_with("pipe:[")) {
+			d.Type = WslFileType::Pipe;
+			inode(6);
+		}
+		else if (target.starts_with("anon_inode:"))
+			d.Type = WslFileType::AnonInode;
+		else if (target.starts_with("/dev/"))
+			d.Type = WslFileType::Device;
+		else if (target.starts_with('/'))
+			d.Type = WslFileType::File;
+		return d;
+	}
+
+	std::vector<WslModule> WslDetails::GetModules() const {
+		std::vector<WslModule> modules;
+		std::unordered_map<std::wstring, size_t> index;
+		for (auto& m : Mappings) {
+			if (!m.Inode || !m.Path.starts_with(L'/'))
+				continue;
+			auto [it, added] = index.try_emplace(m.Path, modules.size());
+			if (added) {
+				WslModule module;
+				module.Path = m.Path;
+				module.Base = m.Start;
+				module.End = m.End;
+				module.Inode = m.Inode;
+				modules.push_back(std::move(module));
+			}
+			auto& module = modules[it->second];
+			module.Base = std::min(module.Base, m.Start);
+			module.End = std::max(module.End, m.End);
+			module.MappedBytes += m.End - m.Start;
+			module.Mappings++;
+			if (m.Protection.size() > 2 && m.Protection[2] == L'x')
+				module.Executable = true;
+			if (m.Deleted)
+				module.Deleted = true;
+		}
+		std::ranges::sort(modules, {}, &WslModule::Base);
+		return modules;
 	}
 
 	std::optional<WslFrame> WslProtocol::ParseFrame(std::string_view text, WslSystem const& system) {
 		WslFrame frame;
 		std::unordered_map<uint32_t, uint32_t> uids;
 		std::unordered_map<uint32_t, std::wstring> commandLines;
-		enum class Section { None, Header, Stat, Uid, Cmdline, Thread } section = Section::None;
+		enum class Section { None, Header, Stat, Uid, Cmdline, Thread, Maps, Files, FileInfo, ThreadDetails } section = Section::None;
 		std::string_view line;
 		bool ended = false, header = false;
 		uint32_t cmdlinePid = 0, threadPid = 0;
+		// the details' parts
+		int64_t infoFd = -1;
+		std::unordered_map<uint32_t, std::pair<uint64_t, uint32_t>> infos;	// fd: position, flags
+		std::unordered_map<uint32_t, WslThread> detailThreads;
+		std::unordered_map<uint32_t, std::wstring> waitChannels;
+		uint32_t detailTid = 0;
+		bool detailWchan = false;
+		auto details = [&](WslDetailKind kind, std::string_view rest) -> WslDetails& {
+			if (!frame.Details)
+				frame.Details.emplace().Pid = (uint32_t)ToNumber(rest);
+			frame.Details->Kinds |= kind;
+			return *frame.Details;
+		};
 		std::string cmdline;
 		auto flushCmdline = [&] {
 			if (cmdlinePid) {
@@ -234,6 +434,28 @@ namespace WinSys {
 			if (line == "#F") {
 				section = Section::Header;
 				header = true;
+				continue;
+			}
+			if (line.starts_with("#M ") || line.starts_with("#D ") || line.starts_with("#H ")) {
+				if (section == Section::Cmdline)
+					flushCmdline();
+				auto kind = line[1] == 'M' ? WslDetailKind::Maps : line[1] == 'D' ? WslDetailKind::Files : WslDetailKind::Threads;
+				details(kind, line.substr(3));
+				section = line[1] == 'M' ? Section::Maps : line[1] == 'D' ? Section::Files : Section::ThreadDetails;
+				continue;
+			}
+			if (line == "#I" && section == Section::Files) {
+				section = Section::FileInfo;
+				continue;
+			}
+			if ((line == "#A" || line == "#G") && frame.Details) {
+				auto access = line == "#A" ? WslAccess::Denied : WslAccess::Gone;
+				if (section == Section::Maps)
+					frame.Details->MapsAccess = access;
+				else if (section == Section::Files)
+					frame.Details->FilesAccess = access;
+				else if (section == Section::ThreadDetails)
+					frame.Details->ThreadsAccess = access;
 				continue;
 			}
 			if (line == "#S" || line == "#U" || line == "#C" || line == "#T" || line == "#E") {
@@ -306,8 +528,52 @@ namespace WinSys {
 						threadPid = PidOfPath(line.substr(4));
 					else if (threadPid) {
 						if (auto t = ParseStat(line, system.PageSize))
-							frame.Threads.push_back({ t->Pid, threadPid, std::move(t->Name), t->State, t->UserTicks, t->SystemTicks, t->StartTicks });
+							frame.Threads.push_back(ThreadOf(std::move(*t), threadPid));
 						threadPid = 0;
+					}
+					break;
+				case Section::Maps:
+					if (auto m = ParseMapping(line))
+						frame.Details->Mappings.push_back(std::move(*m));
+					break;
+				case Section::Files:
+					if (auto d = ParseFileLine(line))
+						frame.Details->Files.push_back(std::move(*d));
+					break;
+				case Section::FileInfo:
+					// "==> /proc/123/fdinfo/4 <==", then "pos:\t0" and "flags:\t02004002"
+					if (auto file = HeadFile(line); !file.empty())
+						infoFd = file.starts_with("/proc/") ? LastNumber(file) : -1;
+					else if (infoFd >= 0) {
+						if (line.starts_with("pos:")) {
+							auto f = Split(line.substr(4));
+							infos[(uint32_t)infoFd].first = f.empty() ? 0 : ToNumber(f[0]);
+						}
+						else if (line.starts_with("flags:")) {
+							auto f = Split(line.substr(6));
+							infos[(uint32_t)infoFd].second = f.empty() ? 0 : (uint32_t)FromOctal(f[0]);
+						}
+					}
+					break;
+				case Section::ThreadDetails:
+					// "==> /proc/123/task/456/stat <==" (or wchan), then its line
+					if (auto file = HeadFile(line); !file.empty()) {
+						detailTid = 0;
+						auto task = file.find("/task/");
+						if (task != std::string_view::npos && file.starts_with("/proc/")) {
+							detailTid = (uint32_t)ToNumber(file.substr(task + 6));
+							detailWchan = file.ends_with("/wchan");
+						}
+					}
+					else if (detailTid && !line.empty()) {
+						if (detailWchan) {
+							// "0": none, or not allowed to see it
+							if (line != "0")
+								waitChannels[detailTid] = FromUtf8(line);
+						}
+						else if (auto t = ParseStat(line, system.PageSize))
+							detailThreads[detailTid] = ThreadOf(std::move(*t), frame.Details->Pid);
+						detailTid = 0;
 					}
 					break;
 			}
@@ -335,6 +601,25 @@ namespace WinSys {
 		}
 		std::erase_if(frame.Processes, [&](auto& p) { return hidden.contains(p.Pid); });
 		std::erase_if(frame.Threads, [&](auto& t) { return hidden.contains(t.Pid); });
+		if (frame.Details) {
+			auto& d = *frame.Details;
+			std::ranges::sort(d.Files, {}, &WslFileDescriptor::Fd);
+			for (auto& f : d.Files)
+				if (auto it = infos.find(f.Fd); it != infos.end()) {
+					f.HasInfo = true;
+					f.Position = it->second.first;
+					f.Flags = it->second.second;
+				}
+			for (auto& [tid, t] : detailThreads) {
+				if (auto it = waitChannels.find(tid); it != waitChannels.end())
+					t.WaitChannel = std::move(it->second);
+				d.Threads.push_back(std::move(t));
+			}
+			std::ranges::sort(d.Threads, {}, &WslThread::Tid);
+			// no thread at all: the process exited
+			if ((d.Kinds & WslDetailKind::Threads) != WslDetailKind::None && d.Threads.empty())
+				d.ThreadsAccess = WslAccess::Gone;
+		}
 		for (auto& p : frame.Processes) {
 			if (auto it = uids.find(p.Pid); it != uids.end()) {
 				p.Uid = it->second;
@@ -362,6 +647,45 @@ namespace WinSys {
 			case L'K': return L"Wakekill";
 		}
 		return L"";
+	}
+
+	std::wstring WslProtocol::PolicyName(uint32_t policy) {
+		switch (policy) {
+			case 0: return L"Normal";
+			case 1: return L"FIFO";
+			case 2: return L"Round Robin";
+			case 3: return L"Batch";
+			case 5: return L"Idle";
+			case 6: return L"Deadline";
+		}
+		return std::to_wstring(policy);
+	}
+
+	std::wstring WslProtocol::FileFlagsText(uint32_t flags) {
+		// the generic values (x86-64's and arm64's alike); O_LARGEFILE, O_DIRECT and O_DIRECTORY differ, so they're left out
+		std::wstring text;
+		if (flags & 010000000)	// O_PATH
+			text = L"Path";
+		else
+			text = (flags & 3) == 0 ? L"Read" : (flags & 3) == 1 ? L"Write" : L"Read/Write";
+		if (flags & 02000)
+			text += L", Append";
+		if (flags & 04000)
+			text += L", Non-blocking";
+		if (flags & 02000000)
+			text += L", Close on exec";
+		return text;
+	}
+
+	PCWSTR WslProtocol::FileTypeName(WslFileType type) {
+		switch (type) {
+			case WslFileType::File: return L"File";
+			case WslFileType::Device: return L"Device";
+			case WslFileType::Socket: return L"Socket";
+			case WslFileType::Pipe: return L"Pipe";
+			case WslFileType::AnonInode: return L"Anonymous inode";
+		}
+		return L"Other";
 	}
 
 	std::vector<WslDistro> WslDistros::Enum() {
@@ -446,7 +770,7 @@ namespace WinSys {
 		Stop();
 	}
 
-	bool WslProcessMonitor::Start(std::wstring const& distro) {
+	bool WslProcessMonitor::Start(std::wstring const& distro, bool asRoot) {
 		// wsl.exe parses its own command line: a quoted name keeps its quotes (and names have no spaces)
 		Stop();
 		m_Distro = distro;
@@ -457,7 +781,7 @@ namespace WinSys {
 		// the ends kept here aren't inherited
 		::SetHandleInformation(inWrite.get(), HANDLE_FLAG_INHERIT, 0);
 		::SetHandleInformation(outRead.get(), HANDLE_FLAG_INHERIT, 0);
-		std::wstring cmd = L"wsl.exe -d " + distro + L" --exec /bin/sh -c \"" + WslProtocol::Script() + L"\"";
+		std::wstring cmd = L"wsl.exe -d " + distro + (asRoot ? L" -u root" : L"") + L" --exec /bin/sh -c \"" + WslProtocol::Script() + L"\"";
 		PROCESS_INFORMATION pi{};
 		if (!StartWsl(cmd, inRead.get(), outWrite.get(), nullptr, pi))
 			return false;
@@ -504,11 +828,12 @@ namespace WinSys {
 		return m_System;
 	}
 
-	void WslProcessMonitor::Request(bool threads) {
+	void WslProcessMonitor::Request(bool threads, uint32_t pid, WslDetailKind kinds) {
 		if (!m_Input)
 			return;
+		auto line = WslProtocol::RequestLine(threads, pid, kinds);
 		DWORD written;
-		if (!::WriteFile(m_Input.get(), threads ? "t\n" : "\n", threads ? 2 : 1, &written, nullptr))
+		if (!::WriteFile(m_Input.get(), line.data(), (DWORD)line.size(), &written, nullptr))
 			m_Input.reset();
 	}
 
