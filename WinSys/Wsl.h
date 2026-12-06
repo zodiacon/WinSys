@@ -238,11 +238,17 @@ namespace WinSys {
 		Environment = 8,	// /proc/<pid>/environ
 		Memory = 16,	// /proc/<pid>/smaps: WslDetails::Regions
 		Network = 32,	// its sockets: WslDetails::Sockets
+		Status = 64,	// /proc/<pid>/status and limits: WslDetails::Status and Limits
 	};
 	DEFINE_ENUM_FLAG_OPERATORS(WslDetailKind);
 
 	// a part of WslDetails: read, not allowed (another user's process when the helper isn't root), or the process exited
 	enum class WslAccess { Ok, Denied, Gone };
+
+	// a resource limit of /proc/<pid>/limits, its values as the kernel writes them ("unlimited", or a number)
+	struct WslLimit {
+		std::wstring Name, Soft, Hard, Units;	// Units empty when the kernel gives none
+	};
 
 	// one process's details, answered with the frame that asked for them
 	struct WslDetails {
@@ -258,6 +264,13 @@ namespace WinSys {
 		std::vector<WslRegion> Regions;			// by address
 		WslAccess NetworkAccess{ WslAccess::Ok };
 		std::vector<WslSocket> Sockets;			// in its descriptors' order, each once
+		WslAccess StatusAccess{ WslAccess::Ok };
+		// /proc/<pid>/status's fields, as name and value (the value's leading tabs and spaces gone), in its order
+		std::vector<std::pair<std::wstring, std::wstring>> Status;
+		std::vector<WslLimit> Limits;			// /proc/<pid>/limits, in its order
+
+		// a status field's value; empty if it has none
+		[[nodiscard]] std::wstring GetStatus(std::wstring_view name) const;
 
 		// the mapped files (the mappings with an inode, by path), by base address
 		[[nodiscard]] std::vector<WslModule> GetModules() const;
@@ -299,8 +312,9 @@ namespace WinSys {
 	// and head -n 1 of every task's stat and wchan, with the headers, "#V <pid>" and its environ's variables, a line each
 	// after a '=' (by sed, so none is taken for a mark; "=#A" when not allowed), "#Q <pid>" and its smaps, a part that
 	// "#N <pid>" and its descriptors' "socket:[inode]" by grep -o, then grep -H of its network namespace's tcp, tcp6,
-	// udp, udp6, unix and netlink tables, a part that can't be read ending in "#A" (not allowed) or "#G" (gone); "#E").
-	// A request line is "<t and r, or -> <m, f, h, e, s and n, or -> <pid>". It ends when its input closes.
+	// udp, udp6, unix and netlink tables, "#J <pid>" and its status's lines after a '=' and its limits' after a '~' (by
+	// sed), a part that can't be read ending in "#A" (not allowed) or "#G" (gone); "#E").
+	// A request line is "<t and r, or -> <m, f, h, e, s, n and u, or -> <pid>". It ends when its input closes.
 	//
 	struct WslProtocol final {
 		// the script for /bin/sh -c: one line without double quotes, so it goes through wsl.exe's command line as one
@@ -350,6 +364,15 @@ namespace WinSys {
 		[[nodiscard]] static std::wstring FileFlagsText(uint32_t flags);
 		// "File", "Device", "Socket", "Pipe", "Anonymous inode", "Other"
 		[[nodiscard]] static PCWSTR FileTypeName(WslFileType type);
+		// a limits line by the header's columns (the offsets of "Soft Limit", "Hard Limit" and "Units" in it)
+		[[nodiscard]] static std::optional<WslLimit> ParseLimitLine(std::string_view line, std::string_view header);
+		// the capabilities of a status line's mask (CapEff: 000001ffffffffff), by name (CAP_CHOWN...); bits the table
+		// doesn't know as "CAP_<bit>"
+		[[nodiscard]] static std::vector<std::wstring> CapabilityNames(uint64_t mask);
+		// the signals of a status line's mask (SigBlk: bit n-1 for signal n), by name (HUP...; RTMIN+n for real time)
+		[[nodiscard]] static std::vector<std::wstring> SignalNames(uint64_t mask);
+		// a status mask's value (hexadecimal); nullopt if it isn't one
+		[[nodiscard]] static std::optional<uint64_t> ParseMask(std::wstring_view text);
 	};
 
 	// a signal a process can be sent: its name for kill -s, its number (x64's and ARM64's), what it asks

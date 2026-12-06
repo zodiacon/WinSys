@@ -221,6 +221,7 @@ namespace WinSys {
 			L"case $d in *n*) echo '#N' $p; if ls /proc/$p/fd >/dev/null 2>&1; then ls -l /proc/$p/fd 2>/dev/null | grep -o 'socket:\\[[0-9]*\\]'; "
 			L"grep -H '' /proc/$p/net/tcp /proc/$p/net/tcp6 /proc/$p/net/udp /proc/$p/net/udp6 /proc/$p/net/unix /proc/$p/net/netlink 2>/dev/null; "
 			L"elif test -d /proc/$p; then echo '#A'; else echo '#G'; fi;; esac; "
+			L"case $d in *u*) echo '#J' $p; if test -d /proc/$p; then sed 's/^/=/' /proc/$p/status 2>/dev/null; sed 's/^/~/' /proc/$p/limits 2>/dev/null; else echo '#G'; fi;; esac; "
 			L"echo '#E'; done";
 	}
 
@@ -303,6 +304,8 @@ namespace WinSys {
 				letters += 's';
 			if ((kinds & WslDetailKind::Network) != WslDetailKind::None)
 				letters += 'n';
+			if ((kinds & WslDetailKind::Status) != WslDetailKind::None)
+				letters += 'u';
 		}
 		if (letters.empty())
 			return line + "- 0\n";
@@ -538,7 +541,8 @@ namespace WinSys {
 		std::unordered_map<uint32_t, Links> links;
 		std::unordered_map<uint32_t, std::wstring> cgroups;
 		std::unordered_map<uint32_t, std::wstring> commandLines;
-		enum class Section { None, Header, Stat, Uid, Links, Cgroup, Cmdline, Thread, Rollup, Maps, Files, FileInfo, ThreadDetails, Environment, Memory, Network } section = Section::None;
+		enum class Section { None, Header, Stat, Uid, Links, Cgroup, Cmdline, Thread, Rollup, Maps, Files, FileInfo, ThreadDetails, Environment, Memory, Network, Status } section = Section::None;
+		std::string limitsHeader;
 		std::string_view line;
 		bool ended = false, header = false;
 		uint32_t cmdlinePid = 0, threadPid = 0;
@@ -575,7 +579,7 @@ namespace WinSys {
 				continue;
 			}
 			if (line.starts_with("#M ") || line.starts_with("#D ") || line.starts_with("#H ") || line.starts_with("#V ") || line.starts_with("#Q ")
-				|| line.starts_with("#N ")) {
+				|| line.starts_with("#N ") || line.starts_with("#J ")) {
 				if (section == Section::Cmdline)
 					flushCmdline();
 				switch (line[1]) {
@@ -584,6 +588,7 @@ namespace WinSys {
 					case 'H': details(WslDetailKind::Threads, line.substr(3)); section = Section::ThreadDetails; break;
 					case 'V': details(WslDetailKind::Environment, line.substr(3)); section = Section::Environment; break;
 					case 'N': details(WslDetailKind::Network, line.substr(3)); section = Section::Network; break;
+					case 'J': details(WslDetailKind::Status, line.substr(3)); section = Section::Status; break;
 					default: details(WslDetailKind::Memory, line.substr(3)); section = Section::Memory; break;
 				}
 				continue;
@@ -606,6 +611,8 @@ namespace WinSys {
 					frame.Details->MemoryAccess = access;
 				else if (section == Section::Network)
 					frame.Details->NetworkAccess = access;
+				else if (section == Section::Status)
+					frame.Details->StatusAccess = access;
 				continue;
 			}
 			if (line == "#S" || line == "#U" || line == "#L" || line == "#O" || line == "#C" || line == "#T" || line == "#Y" || line == "#E") {
@@ -787,6 +794,26 @@ namespace WinSys {
 						env.emplace_back(FromUtf8(text.substr(0, eq)), FromUtf8(text.substr(eq + 1)));
 					break;
 				}
+				case Section::Status:
+					// "=Name:\tvalue" (status), "~Max cpu time   unlimited   unlimited   seconds" (limits, its header first)
+					if (line.starts_with('=')) {
+						auto text = line.substr(1);
+						auto colon = text.find(':');
+						if (colon == std::string_view::npos || colon == 0)
+							break;
+						auto value = text.substr(colon + 1);
+						while (!value.empty() && (value.front() == '\t' || value.front() == ' '))
+							value.remove_prefix(1);
+						frame.Details->Status.emplace_back(FromUtf8(text.substr(0, colon)), FromUtf8(value));
+					}
+					else if (line.starts_with('~')) {
+						auto text = line.substr(1);
+						if (text.starts_with("Limit "))
+							limitsHeader = text;
+						else if (auto limit = ParseLimitLine(text, limitsHeader))
+							frame.Details->Limits.push_back(std::move(*limit));
+					}
+					break;
 				case Section::Memory:
 					// a region's mapping line, then its lines
 					if (auto m = ParseMapping(line))
@@ -1883,6 +1910,78 @@ namespace WinSys {
 
 	bool WslDistros::Signal(std::wstring const& distro, uint32_t pid, PCWSTR signal, std::wstring& error) {
 		return RunAsRoot(distro, L"kill -s " + std::wstring(signal) + L" " + std::to_wstring(pid), L"kill", error);
+	}
+
+	std::wstring WslDetails::GetStatus(std::wstring_view name) const {
+		auto it = std::ranges::find(Status, name, [](auto& field) -> std::wstring const& { return field.first; });
+		return it == Status.end() ? std::wstring() : it->second;
+	}
+
+	std::optional<WslLimit> WslProtocol::ParseLimitLine(std::string_view line, std::string_view header) {
+		auto soft = header.find("Soft Limit"), hard = header.find("Hard Limit"), units = header.find("Units");
+		if (soft == std::string_view::npos || hard == std::string_view::npos || units == std::string_view::npos
+			|| !(soft < hard && hard < units) || line.size() <= soft)
+			return {};
+		auto cell = [&](size_t from, size_t to) {
+			auto text = from < line.size() ? line.substr(from, to == std::string_view::npos ? to : to - from) : std::string_view();
+			while (!text.empty() && (text.back() == ' ' || text.back() == '\t'))
+				text.remove_suffix(1);
+			while (!text.empty() && text.front() == ' ')
+				text.remove_prefix(1);
+			return FromUtf8(text);
+		};
+		WslLimit limit{ cell(0, soft), cell(soft, hard), cell(hard, units), cell(units, std::string_view::npos) };
+		if (limit.Name.empty() || limit.Soft.empty())
+			return {};
+		return limit;
+	}
+
+	std::optional<uint64_t> WslProtocol::ParseMask(std::wstring_view text) {
+		if (text.empty() || text.size() > 16)
+			return {};
+		uint64_t value = 0;
+		for (auto ch : text) {
+			int digit = ch >= L'0' && ch <= L'9' ? ch - L'0' : ch >= L'a' && ch <= L'f' ? ch - L'a' + 10 : ch >= L'A' && ch <= L'F' ? ch - L'A' + 10 : -1;
+			if (digit < 0)
+				return {};
+			value = value << 4 | (uint64_t)digit;
+		}
+		return value;
+	}
+
+	std::vector<std::wstring> WslProtocol::CapabilityNames(uint64_t mask) {
+		// linux/capability.h, by bit
+		static PCWSTR const names[] = {
+			L"CHOWN", L"DAC_OVERRIDE", L"DAC_READ_SEARCH", L"FOWNER", L"FSETID", L"KILL", L"SETGID", L"SETUID",
+			L"SETPCAP", L"LINUX_IMMUTABLE", L"NET_BIND_SERVICE", L"NET_BROADCAST", L"NET_ADMIN", L"NET_RAW", L"IPC_LOCK", L"IPC_OWNER",
+			L"SYS_MODULE", L"SYS_RAWIO", L"SYS_CHROOT", L"SYS_PTRACE", L"SYS_PACCT", L"SYS_ADMIN", L"SYS_BOOT", L"SYS_NICE",
+			L"SYS_RESOURCE", L"SYS_TIME", L"SYS_TTY_CONFIG", L"MKNOD", L"LEASE", L"AUDIT_WRITE", L"AUDIT_CONTROL", L"SETFCAP",
+			L"MAC_OVERRIDE", L"MAC_ADMIN", L"SYSLOG", L"WAKE_ALARM", L"BLOCK_SUSPEND", L"AUDIT_READ", L"PERFMON", L"BPF",
+			L"CHECKPOINT_RESTORE",
+		};
+		std::vector<std::wstring> result;
+		for (int bit = 0; bit < 64; bit++)
+			if (mask & (1ull << bit))
+				result.push_back(L"CAP_" + (bit < _countof(names) ? std::wstring(names[bit]) : std::to_wstring(bit)));
+		return result;
+	}
+
+	std::vector<std::wstring> WslProtocol::SignalNames(uint64_t mask) {
+		// x64's and ARM64's numbers, 1 to 31; 32 and 33 are glibc's own; SIGRTMIN is 34 to glibc
+		static PCWSTR const names[] = {
+			L"HUP", L"INT", L"QUIT", L"ILL", L"TRAP", L"ABRT", L"BUS", L"FPE", L"KILL", L"USR1", L"SEGV", L"USR2", L"PIPE", L"ALRM",
+			L"TERM", L"STKFLT", L"CHLD", L"CONT", L"STOP", L"TSTP", L"TTIN", L"TTOU", L"URG", L"XCPU", L"XFSZ", L"VTALRM", L"PROF",
+			L"WINCH", L"IO", L"PWR", L"SYS",
+		};
+		std::vector<std::wstring> result;
+		for (int bit = 0; bit < 64; bit++) {
+			if (!(mask & (1ull << bit)))
+				continue;
+			int signal = bit + 1;
+			result.push_back(signal <= _countof(names) ? std::wstring(names[signal - 1])
+				: signal >= 34 ? L"RTMIN+" + std::to_wstring(signal - 34) : L"SIG" + std::to_wstring(signal));
+		}
+		return result;
 	}
 
 	std::span<WslSignal const> WslDistros::Signals() {
