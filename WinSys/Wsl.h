@@ -72,6 +72,22 @@ namespace WinSys {
 		bool Deleted{ false };
 	};
 
+	// a memory region of a process, from /proc/<pid>/smaps: its mapping, and how much of it is in memory, in bytes
+	struct WslRegion {
+		WslMapping Mapping;
+		uint64_t Rss{ 0 }, Pss{ 0 };	// resident; its proportional share (a shared page divided among its sharers)
+		uint64_t SharedClean{ 0 }, SharedDirty{ 0 }, PrivateClean{ 0 }, PrivateDirty{ 0 };
+		uint64_t Anonymous{ 0 }, Swap{ 0 }, Locked{ 0 };
+		std::wstring Flags;	// VmFlags: two letters each ("rd ex mr mw me sd")
+
+		[[nodiscard]] uint64_t Private() const {
+			return PrivateClean + PrivateDirty;
+		}
+		[[nodiscard]] uint64_t Shared() const {
+			return SharedClean + SharedDirty;
+		}
+	};
+
 	enum class WslFileType { File, Device, Socket, Pipe, AnonInode, Other };
 
 	// an open file descriptor of a process, from ls -l /proc/<pid>/fd and its /proc/<pid>/fdinfo
@@ -91,6 +107,8 @@ namespace WinSys {
 		Maps = 1,		// /proc/<pid>/maps: WslDetails::Mappings, and Modules()
 		Files = 2,		// the file descriptors
 		Threads = 4,	// the threads, with their priority, processor and wait channel
+		Environment = 8,	// /proc/<pid>/environ
+		Memory = 16,	// /proc/<pid>/smaps: WslDetails::Regions
 	};
 	DEFINE_ENUM_FLAG_OPERATORS(WslDetailKind);
 
@@ -102,9 +120,13 @@ namespace WinSys {
 		uint32_t Pid{ 0 };
 		WslDetailKind Kinds{ WslDetailKind::None };	// the parts answered
 		WslAccess MapsAccess{ WslAccess::Ok }, FilesAccess{ WslAccess::Ok }, ThreadsAccess{ WslAccess::Ok };
+		WslAccess EnvironmentAccess{ WslAccess::Ok }, MemoryAccess{ WslAccess::Ok };
 		std::vector<WslMapping> Mappings;
 		std::vector<WslFileDescriptor> Files;	// by descriptor
 		std::vector<WslThread> Threads;			// by TID
+		// its variables, as name and value, in the order the process has them (a value with a line break keeps it)
+		std::vector<std::pair<std::wstring, std::wstring>> Environment;
+		std::vector<WslRegion> Regions;			// by address
 
 		// the mapped files (the mappings with an inode, by path), by base address
 		[[nodiscard]] std::vector<WslModule> GetModules() const;
@@ -139,8 +161,10 @@ namespace WinSys {
 	// with head's "==> file <==" headers and the NULs made spaces; for a request line "t", "#T" and every
 	// /proc/<pid>/task/<tid>/stat by head -n 1, with its headers; for a request line naming a process's details, "#M <pid>"
 	// and its maps, "#D <pid>", ls -l of its fd folder, "#I" and the first two lines of every fdinfo by head, "#H <pid>"
-	// and head -n 1 of every task's stat and wchan, with the headers, a part that can't be read ending in "#A" (not
-	// allowed) or "#G" (gone); "#E"). A request line is "<t or -> <m, f and h, or -> <pid>". It ends when its input closes.
+	// and head -n 1 of every task's stat and wchan, with the headers, "#V <pid>" and its environ's variables, a line each
+	// after a '=' (by sed, so none is taken for a mark; "=#A" when not allowed), "#Q <pid>" and its smaps, a part that
+	// can't be read ending in "#A" (not allowed) or "#G" (gone); "#E"). A request line is "<t or -> <m, f, h, e and s, or
+	// -> <pid>". It ends when its input closes.
 	//
 	struct WslProtocol final {
 		// the script for /bin/sh -c: one line without double quotes, so it goes through wsl.exe's command line as one
@@ -158,6 +182,8 @@ namespace WinSys {
 		// a line of ls -l /proc/<pid>/fd ("lrwx------ 1 root root 64 Dec  5 17:17 3 -> socket:[10449]"; GNU's or
 		// busybox's); nothing if it isn't one ("total 0")
 		[[nodiscard]] static std::optional<WslFileDescriptor> ParseFileLine(std::string_view line);
+		// a line of smaps after a region's mapping ("Rss:   36 kB", "VmFlags: rd mr"), into the region; false if it's none
+		static bool ParseRegionLine(std::string_view line, WslRegion& region);
 		// the request line for a frame, with threads or not, and a process's details or not
 		[[nodiscard]] static std::string RequestLine(bool threads, uint32_t pid = 0, WslDetailKind kinds = WslDetailKind::None);
 		// "Running", "Sleeping", "Disk sleep", "Zombie", "Stopped"...

@@ -212,6 +212,9 @@ namespace WinSys {
 			L"case $d in *f*) echo '#D' $p; ls -l /proc/$p/fd 2>/dev/null || if test -d /proc/$p; then echo '#A'; else echo '#G'; fi; "
 			L"echo '#I'; head -n 2 /dev/null /proc/$p/fdinfo/[0-9]* 2>/dev/null; echo;; esac; "
 			L"case $d in *h*) echo '#H' $p; if test -d /proc/$p/task; then head -n 1 /dev/null /proc/$p/task/[0-9]*/stat /proc/$p/task/[0-9]*/wchan 2>/dev/null; echo; else echo '#G'; fi;; esac; "
+			// every variable a line, each line after a '=', so none can be taken for a section's mark
+			L"case $d in *e*) echo '#V' $p; if test -d /proc/$p; then { tr '\\0' '\\n' < /proc/$p/environ || echo '#A'; } 2>/dev/null | sed 's/^/=/'; else echo '#G'; fi;; esac; "
+			L"case $d in *s*) echo '#Q' $p; cat /proc/$p/smaps 2>/dev/null || if test -d /proc/$p; then echo '#A'; else echo '#G'; fi;; esac; "
 			L"echo '#E'; done";
 	}
 
@@ -225,6 +228,10 @@ namespace WinSys {
 				letters += 'f';
 			if ((kinds & WslDetailKind::Threads) != WslDetailKind::None)
 				letters += 'h';
+			if ((kinds & WslDetailKind::Environment) != WslDetailKind::None)
+				letters += 'e';
+			if ((kinds & WslDetailKind::Memory) != WslDetailKind::None)
+				letters += 's';
 		}
 		if (letters.empty())
 			return line + "- 0\n";
@@ -331,6 +338,44 @@ namespace WinSys {
 		return m;
 	}
 
+	bool WslProtocol::ParseRegionLine(std::string_view line, WslRegion& region) {
+		auto colon = line.find(':');
+		if (colon == std::string_view::npos || colon == 0)
+			return false;
+		auto key = line.substr(0, colon);
+		auto rest = line.substr(colon + 1);
+		if (key == "VmFlags") {
+			while (!rest.empty() && rest.front() == ' ')
+				rest.remove_prefix(1);
+			while (!rest.empty() && rest.back() == ' ')
+				rest.remove_suffix(1);
+			region.Flags = FromUtf8(rest);
+			return true;
+		}
+		// "Rss:                  36 kB"
+		auto f = Split(rest);
+		if (f.size() != 2 || f[1] != "kB")
+			return false;
+		auto bytes = ToNumber(f[0]) * 1024;
+		struct Field {
+			std::string_view Key;
+			uint64_t WslRegion::* Value;
+		};
+		static const Field fields[] = {
+			{ "Rss", &WslRegion::Rss }, { "Pss", &WslRegion::Pss },
+			{ "Shared_Clean", &WslRegion::SharedClean }, { "Shared_Dirty", &WslRegion::SharedDirty },
+			{ "Private_Clean", &WslRegion::PrivateClean }, { "Private_Dirty", &WslRegion::PrivateDirty },
+			{ "Anonymous", &WslRegion::Anonymous }, { "Swap", &WslRegion::Swap }, { "Locked", &WslRegion::Locked },
+		};
+		for (auto& field : fields)
+			if (key == field.Key) {
+				region.*field.Value = bytes;
+				break;
+			}
+		// the others (Size, KernelPageSize, Pss_Dirty...) are known lines too
+		return true;
+	}
+
 	std::optional<WslFileDescriptor> WslProtocol::ParseFileLine(std::string_view line) {
 		// "lrwx------+ 1 root root 64 Dec  5 17:17 100 -> socket:[10449]": the descriptor is the word before " -> "
 		if (!line.starts_with('l'))
@@ -403,7 +448,7 @@ namespace WinSys {
 		WslFrame frame;
 		std::unordered_map<uint32_t, uint32_t> uids;
 		std::unordered_map<uint32_t, std::wstring> commandLines;
-		enum class Section { None, Header, Stat, Uid, Cmdline, Thread, Maps, Files, FileInfo, ThreadDetails } section = Section::None;
+		enum class Section { None, Header, Stat, Uid, Cmdline, Thread, Maps, Files, FileInfo, ThreadDetails, Environment, Memory } section = Section::None;
 		std::string_view line;
 		bool ended = false, header = false;
 		uint32_t cmdlinePid = 0, threadPid = 0;
@@ -436,12 +481,16 @@ namespace WinSys {
 				header = true;
 				continue;
 			}
-			if (line.starts_with("#M ") || line.starts_with("#D ") || line.starts_with("#H ")) {
+			if (line.starts_with("#M ") || line.starts_with("#D ") || line.starts_with("#H ") || line.starts_with("#V ") || line.starts_with("#Q ")) {
 				if (section == Section::Cmdline)
 					flushCmdline();
-				auto kind = line[1] == 'M' ? WslDetailKind::Maps : line[1] == 'D' ? WslDetailKind::Files : WslDetailKind::Threads;
-				details(kind, line.substr(3));
-				section = line[1] == 'M' ? Section::Maps : line[1] == 'D' ? Section::Files : Section::ThreadDetails;
+				switch (line[1]) {
+					case 'M': details(WslDetailKind::Maps, line.substr(3)); section = Section::Maps; break;
+					case 'D': details(WslDetailKind::Files, line.substr(3)); section = Section::Files; break;
+					case 'H': details(WslDetailKind::Threads, line.substr(3)); section = Section::ThreadDetails; break;
+					case 'V': details(WslDetailKind::Environment, line.substr(3)); section = Section::Environment; break;
+					default: details(WslDetailKind::Memory, line.substr(3)); section = Section::Memory; break;
+				}
 				continue;
 			}
 			if (line == "#I" && section == Section::Files) {
@@ -456,6 +505,10 @@ namespace WinSys {
 					frame.Details->FilesAccess = access;
 				else if (section == Section::ThreadDetails)
 					frame.Details->ThreadsAccess = access;
+				else if (section == Section::Environment)
+					frame.Details->EnvironmentAccess = access;
+				else if (section == Section::Memory)
+					frame.Details->MemoryAccess = access;
 				continue;
 			}
 			if (line == "#S" || line == "#U" || line == "#C" || line == "#T" || line == "#E") {
@@ -539,6 +592,34 @@ namespace WinSys {
 				case Section::Files:
 					if (auto d = ParseFileLine(line))
 						frame.Details->Files.push_back(std::move(*d));
+					break;
+				case Section::Environment:
+				{
+					// "=NAME=value"; "=#A": not allowed
+					if (!line.starts_with('='))
+						break;
+					auto& env = frame.Details->Environment;
+					auto text = line.substr(1);
+					if (text == "#A") {
+						frame.Details->EnvironmentAccess = WslAccess::Denied;
+						break;
+					}
+					auto eq = text.find('=');
+					// no name: the rest of a value with a line break
+					if (eq == std::string_view::npos || eq == 0) {
+						if (!env.empty())
+							env.back().second += L"\n" + FromUtf8(text);
+					}
+					else
+						env.emplace_back(FromUtf8(text.substr(0, eq)), FromUtf8(text.substr(eq + 1)));
+					break;
+				}
+				case Section::Memory:
+					// a region's mapping line, then its lines
+					if (auto m = ParseMapping(line))
+						frame.Details->Regions.push_back({ std::move(*m) });
+					else if (!frame.Details->Regions.empty())
+						ParseRegionLine(line, frame.Details->Regions.back());
 					break;
 				case Section::FileInfo:
 					// "==> /proc/123/fdinfo/4 <==", then "pos:\t0" and "flags:\t02004002"
