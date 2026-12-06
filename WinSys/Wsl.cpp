@@ -217,6 +217,9 @@ namespace WinSys {
 			// every variable a line, each line after a '=', so none can be taken for a section's mark
 			L"case $d in *e*) echo '#V' $p; if test -d /proc/$p; then { tr '\\0' '\\n' < /proc/$p/environ || echo '#A'; } 2>/dev/null | sed 's/^/=/'; else echo '#G'; fi;; esac; "
 			L"case $d in *s*) echo '#Q' $p; cat /proc/$p/smaps 2>/dev/null || if test -d /proc/$p; then echo '#A'; else echo '#G'; fi;; esac; "
+			L"case $d in *n*) echo '#N' $p; if ls /proc/$p/fd >/dev/null 2>&1; then ls -l /proc/$p/fd 2>/dev/null | grep -o 'socket:\\[[0-9]*\\]'; "
+			L"grep -H '' /proc/$p/net/tcp /proc/$p/net/tcp6 /proc/$p/net/udp /proc/$p/net/udp6 /proc/$p/net/unix /proc/$p/net/netlink 2>/dev/null; "
+			L"elif test -d /proc/$p; then echo '#A'; else echo '#G'; fi;; esac; "
 			L"echo '#E'; done";
 	}
 
@@ -234,6 +237,8 @@ namespace WinSys {
 				letters += 'e';
 			if ((kinds & WslDetailKind::Memory) != WslDetailKind::None)
 				letters += 's';
+			if ((kinds & WslDetailKind::Network) != WslDetailKind::None)
+				letters += 'n';
 		}
 		if (letters.empty())
 			return line + "- 0\n";
@@ -465,7 +470,7 @@ namespace WinSys {
 		std::unordered_map<uint32_t, Links> links;
 		std::unordered_map<uint32_t, std::wstring> cgroups;
 		std::unordered_map<uint32_t, std::wstring> commandLines;
-		enum class Section { None, Header, Stat, Uid, Links, Cgroup, Cmdline, Thread, Maps, Files, FileInfo, ThreadDetails, Environment, Memory } section = Section::None;
+		enum class Section { None, Header, Stat, Uid, Links, Cgroup, Cmdline, Thread, Maps, Files, FileInfo, ThreadDetails, Environment, Memory, Network } section = Section::None;
 		std::string_view line;
 		bool ended = false, header = false;
 		uint32_t cmdlinePid = 0, threadPid = 0;
@@ -476,6 +481,9 @@ namespace WinSys {
 		std::unordered_map<uint32_t, std::wstring> waitChannels;
 		uint32_t detailTid = 0;
 		bool detailWchan = false;
+		// the network: the process's socket inodes in its descriptors' order, and the namespace's sockets by inode
+		std::vector<uint64_t> socketInodes;
+		std::unordered_map<uint64_t, WslSocket> sockets;
 		auto details = [&](WslDetailKind kind, std::string_view rest) -> WslDetails& {
 			if (!frame.Details)
 				frame.Details.emplace().Pid = (uint32_t)ToNumber(rest);
@@ -498,7 +506,8 @@ namespace WinSys {
 				header = true;
 				continue;
 			}
-			if (line.starts_with("#M ") || line.starts_with("#D ") || line.starts_with("#H ") || line.starts_with("#V ") || line.starts_with("#Q ")) {
+			if (line.starts_with("#M ") || line.starts_with("#D ") || line.starts_with("#H ") || line.starts_with("#V ") || line.starts_with("#Q ")
+				|| line.starts_with("#N ")) {
 				if (section == Section::Cmdline)
 					flushCmdline();
 				switch (line[1]) {
@@ -506,6 +515,7 @@ namespace WinSys {
 					case 'D': details(WslDetailKind::Files, line.substr(3)); section = Section::Files; break;
 					case 'H': details(WslDetailKind::Threads, line.substr(3)); section = Section::ThreadDetails; break;
 					case 'V': details(WslDetailKind::Environment, line.substr(3)); section = Section::Environment; break;
+					case 'N': details(WslDetailKind::Network, line.substr(3)); section = Section::Network; break;
 					default: details(WslDetailKind::Memory, line.substr(3)); section = Section::Memory; break;
 				}
 				continue;
@@ -526,6 +536,8 @@ namespace WinSys {
 					frame.Details->EnvironmentAccess = access;
 				else if (section == Section::Memory)
 					frame.Details->MemoryAccess = access;
+				else if (section == Section::Network)
+					frame.Details->NetworkAccess = access;
 				continue;
 			}
 			if (line == "#S" || line == "#U" || line == "#L" || line == "#O" || line == "#C" || line == "#T" || line == "#E") {
@@ -682,6 +694,15 @@ namespace WinSys {
 					else if (!frame.Details->Regions.empty())
 						ParseRegionLine(line, frame.Details->Regions.back());
 					break;
+				case Section::Network:
+					// "socket:[13382]", then the tables' lines
+					if (line.starts_with("socket:[")) {
+						if (auto inode = ToNumber(line.substr(8)); inode && std::ranges::find(socketInodes, inode) == socketInodes.end())
+							socketInodes.push_back(inode);
+					}
+					else if (auto s = ParseSocketLine(line); s && s->Inode)
+						sockets.try_emplace(s->Inode, std::move(*s));
+					break;
 				case Section::FileInfo:
 					// "==> /proc/123/fdinfo/4 <==", then "pos:\t0" and "flags:\t02004002"
 					if (auto file = HeadFile(line); !file.empty())
@@ -758,6 +779,16 @@ namespace WinSys {
 				d.Threads.push_back(std::move(t));
 			}
 			std::ranges::sort(d.Threads, {}, &WslThread::Tid);
+			// the process's sockets, from the namespace's (one in no table read: only its inode)
+			for (auto inode : socketInodes) {
+				if (auto it = sockets.find(inode); it != sockets.end())
+					d.Sockets.push_back(std::move(it->second));
+				else {
+					WslSocket other;
+					other.Inode = inode;
+					d.Sockets.push_back(std::move(other));
+				}
+			}
 			// no thread at all: the process exited
 			if ((d.Kinds & WslDetailKind::Threads) != WslDetailKind::None && d.Threads.empty())
 				d.ThreadsAccess = WslAccess::Gone;
@@ -786,6 +817,211 @@ namespace WinSys {
 				p.Cgroup = std::move(it->second);
 		}
 		return frame;
+	}
+
+	namespace {
+		// an address of /proc/net/tcp: the kernel's 32-bit words in hex, each in the machine's order (little-endian)
+		std::wstring IpAddress(std::string_view hex, bool& ipv6) {
+			uint8_t bytes[16]{};
+			ipv6 = hex.size() == 32;
+			if (!ipv6 && hex.size() != 8)
+				return L"";
+			for (size_t w = 0; w < hex.size() / 8; w++) {
+				auto word = (uint32_t)FromHex(hex.substr(w * 8, 8));
+				for (int b = 0; b < 4; b++)
+					bytes[w * 4 + b] = uint8_t(word >> (8 * b));
+			}
+			auto v4 = [](uint8_t const* b) {
+				return std::to_wstring(b[0]) + L"." + std::to_wstring(b[1]) + L"." + std::to_wstring(b[2]) + L"." + std::to_wstring(b[3]);
+			};
+			if (!ipv6)
+				return v4(bytes);
+			uint16_t groups[8];
+			for (int i = 0; i < 8; i++)
+				groups[i] = uint16_t(bytes[i * 2] << 8 | bytes[i * 2 + 1]);
+			// an IPv4-mapped address: ::ffff:a.b.c.d
+			if (std::all_of(groups, groups + 5, [](auto g) { return g == 0; }) && groups[5] == 0xffff)
+				return L"::ffff:" + v4(bytes + 12);
+			// the longest run of two or more zero groups becomes "::"
+			int best = -1, bestLength = 1;
+			for (int i = 0; i < 8;) {
+				if (groups[i]) {
+					i++;
+					continue;
+				}
+				int j = i;
+				while (j < 8 && groups[j] == 0)
+					j++;
+				if (j - i > bestLength) {
+					best = i;
+					bestLength = j - i;
+				}
+				i = j;
+			}
+			std::wstring text;
+			wchar_t buffer[8];
+			for (int i = 0; i < 8; i++) {
+				if (i == best) {
+					text += L"::";
+					i += bestLength - 1;
+					continue;
+				}
+				if (!text.empty() && text.back() != L':')
+					text += L':';
+				StringCchPrintfW(buffer, _countof(buffer), L"%x", groups[i]);
+				text += buffer;
+			}
+			return text;
+		}
+
+		// "0100007F:8C63"
+		bool Endpoint(std::string_view text, std::wstring& address, uint32_t& port, bool& ipv6) {
+			auto colon = text.find(':');
+			if (colon == std::string_view::npos)
+				return false;
+			address = IpAddress(text.substr(0, colon), ipv6);
+			port = (uint32_t)FromHex(text.substr(colon + 1));
+			return !address.empty();
+		}
+
+		PCWSTR NetlinkName(uint32_t protocol) {
+			switch (protocol) {
+				case 0: return L"Route";
+				case 2: return L"Usersock";
+				case 4: return L"Sock Diag";
+				case 6: return L"XFRM";
+				case 7: return L"SELinux";
+				case 9: return L"Audit";
+				case 10: return L"FIB Lookup";
+				case 11: return L"Connector";
+				case 12: return L"Netfilter";
+				case 15: return L"Kobject UEvent";
+				case 16: return L"Generic";
+				case 18: return L"SCSI Transport";
+				case 19: return L"Crypto";
+				case 20: return L"RDMA";
+			}
+			return nullptr;
+		}
+	}
+
+	std::optional<WslSocket> WslProtocol::ParseSocketLine(std::string_view line) {
+		// "/proc/87/net/tcp:   0: 0100007F:8C63 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 13269 1 ..."
+		auto net = line.find("/net/");
+		if (!line.starts_with("/proc/") || net == std::string_view::npos)
+			return {};
+		auto colon = line.find(':', net);
+		if (colon == std::string_view::npos)
+			return {};
+		auto table = line.substr(net + 5, colon - net - 5);
+		auto rest = line.substr(colon + 1);
+		auto f = Split(rest);
+		WslSocket s;
+		if (table == "tcp" || table == "tcp6" || table == "udp" || table == "udp6") {
+			// the header: "sl local_address ..."
+			if (f.size() < 10 || !f[0].ends_with(':'))
+				return {};
+			s.Kind = table.starts_with("tcp") ? WslSocketKind::Tcp : WslSocketKind::Udp;
+			if (!Endpoint(f[1], s.LocalAddress, s.LocalPort, s.IPv6) || !Endpoint(f[2], s.RemoteAddress, s.RemotePort, s.IPv6))
+				return {};
+			s.State = (uint8_t)FromHex(f[3]);
+			if (auto queues = f[4].find(':'); queues != std::string_view::npos) {
+				s.SendQueue = (uint32_t)FromHex(f[4].substr(0, queues));
+				s.ReceiveQueue = (uint32_t)FromHex(f[4].substr(queues + 1));
+			}
+			s.Uid = (uint32_t)ToNumber(f[7]);
+			s.Inode = ToNumber(f[9]);
+			s.Listening = s.Kind == WslSocketKind::Tcp && s.State == 0x0A;
+			return s;
+		}
+		if (table == "unix") {
+			// "ffff8d349ad27080: 00000002 00000000 00010000 0001 01 33267 /run/WSL/1_interop" (Num RefCount Protocol Flags
+			// Type St Inode Path); the header: "Num RefCount..."
+			if (f.size() < 7 || !f[0].ends_with(':'))
+				return {};
+			s.Kind = WslSocketKind::Unix;
+			s.Listening = (FromHex(f[3]) & 0x10000) != 0;
+			s.UnixType = (uint32_t)FromHex(f[4]);
+			s.State = (uint8_t)FromHex(f[5]);
+			s.Inode = ToNumber(f[6]);
+			if (f.size() > 7) {
+				// the path is the rest of the line, and may hold spaces
+				auto path = rest.substr(f[7].data() - rest.data());
+				while (!path.empty() && (path.back() == ' ' || path.back() == ''))
+					path.remove_suffix(1);
+				s.LocalAddress = FromUtf8(path);
+			}
+			return s;
+		}
+		if (table == "netlink") {
+			// "ffff8d3487b66800 0   87         00000111 0        0        0     2        0        13382" (sk Eth Pid Groups
+			// Rmem Wmem Dump Locks Drops Inode); the header: "sk Eth..."
+			if (f.size() < 10 || f[0] == "sk")
+				return {};
+			s.Kind = WslSocketKind::Netlink;
+			s.NetlinkProtocol = (uint32_t)ToNumber(f[1]);
+			auto name = NetlinkName(s.NetlinkProtocol);
+			s.LocalAddress = name ? name : std::to_wstring(s.NetlinkProtocol);
+			s.LocalPort = (uint32_t)ToNumber(f[2]);
+			s.ReceiveQueue = (uint32_t)ToNumber(f[4]);
+			s.SendQueue = (uint32_t)ToNumber(f[5]);
+			s.Inode = ToNumber(f[9]);
+			return s;
+		}
+		return {};
+	}
+
+	PCWSTR WslProtocol::SocketStateName(WslSocket const& s) {
+		switch (s.Kind) {
+			case WslSocketKind::Tcp:
+				switch (s.State) {
+					case 0x01: return L"Established";
+					case 0x02: return L"SYN Sent";
+					case 0x03: return L"SYN Received";
+					case 0x04: return L"FIN Wait 1";
+					case 0x05: return L"FIN Wait 2";
+					case 0x06: return L"Time Wait";
+					case 0x07: return L"Closed";
+					case 0x08: return L"Close Wait";
+					case 0x09: return L"Last ACK";
+					case 0x0A: return L"Listen";
+					case 0x0B: return L"Closing";
+					case 0x0C: return L"New SYN Received";
+				}
+				break;
+			case WslSocketKind::Udp:
+				return s.State == 0x01 ? L"Connected" : L"";
+			case WslSocketKind::Unix:
+				if (s.Listening)
+					return L"Listening";
+				switch (s.State) {
+					case 1: return L"Unconnected";
+					case 2: return L"Connecting";
+					case 3: return L"Connected";
+					case 4: return L"Disconnecting";
+				}
+				break;
+		}
+		return L"";
+	}
+
+	PCWSTR WslProtocol::SocketKindName(WslSocket const& s) {
+		switch (s.Kind) {
+			case WslSocketKind::Tcp: return s.IPv6 ? L"TCP6" : L"TCP";
+			case WslSocketKind::Udp: return s.IPv6 ? L"UDP6" : L"UDP";
+			case WslSocketKind::Unix: return L"Unix";
+			case WslSocketKind::Netlink: return L"Netlink";
+		}
+		return L"Other";
+	}
+
+	PCWSTR WslProtocol::UnixTypeName(uint32_t type) {
+		switch (type) {
+			case 1: return L"Stream";
+			case 2: return L"Datagram";
+			case 5: return L"Sequenced packets";
+		}
+		return L"";
 	}
 
 	std::wstring WslProtocol::TerminalName(uint32_t ttyNr) {

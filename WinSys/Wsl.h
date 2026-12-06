@@ -88,6 +88,29 @@ namespace WinSys {
 		bool Deleted{ false };
 	};
 
+	enum class WslSocketKind {
+		Other,		// a socket in none of the tables read (packet, raw, vsock...): only its inode
+		Tcp, Udp, Unix, Netlink,
+	};
+
+	// a socket of a process: its row in its network namespace's /proc/net table, found by the inode of one of its
+	// descriptors (socket:[inode])
+	struct WslSocket {
+		WslSocketKind Kind{ WslSocketKind::Other };
+		bool IPv6{ false };
+		// IP addresses ("127.0.0.1", "::", "::ffff:10.0.0.1"); a Unix socket's path in LocalAddress (empty: unnamed;
+		// "@name": abstract); a netlink socket's protocol name
+		std::wstring LocalAddress, RemoteAddress;
+		uint32_t LocalPort{ 0 }, RemotePort{ 0 };	// a netlink socket's port ID in LocalPort
+		uint8_t State{ 0 };	// TCP's (WslProtocol::SocketStateName); UDP: 7 unconnected, 1 connected; Unix: 1 to 4
+		uint32_t SendQueue{ 0 }, ReceiveQueue{ 0 };
+		uint32_t Uid{ UINT32_MAX };		// TCP's and UDP's owner
+		uint64_t Inode{ 0 };
+		uint32_t UnixType{ 0 };		// 1 stream, 2 datagram, 5 sequenced packets
+		bool Listening{ false };	// TCP's LISTEN; a Unix socket accepting connections
+		uint32_t NetlinkProtocol{ 0 };
+	};
+
 	// a memory region of a process, from /proc/<pid>/smaps: its mapping, and how much of it is in memory, in bytes
 	struct WslRegion {
 		WslMapping Mapping;
@@ -125,6 +148,7 @@ namespace WinSys {
 		Threads = 4,	// the threads, with their priority, processor and wait channel
 		Environment = 8,	// /proc/<pid>/environ
 		Memory = 16,	// /proc/<pid>/smaps: WslDetails::Regions
+		Network = 32,	// its sockets: WslDetails::Sockets
 	};
 	DEFINE_ENUM_FLAG_OPERATORS(WslDetailKind);
 
@@ -143,6 +167,8 @@ namespace WinSys {
 		// its variables, as name and value, in the order the process has them (a value with a line break keeps it)
 		std::vector<std::pair<std::wstring, std::wstring>> Environment;
 		std::vector<WslRegion> Regions;			// by address
+		WslAccess NetworkAccess{ WslAccess::Ok };
+		std::vector<WslSocket> Sockets;			// in its descriptors' order, each once
 
 		// the mapped files (the mappings with an inode, by path), by base address
 		[[nodiscard]] std::vector<WslModule> GetModules() const;
@@ -180,8 +206,9 @@ namespace WinSys {
 	// and its maps, "#D <pid>", ls -l of its fd folder, "#I" and the first two lines of every fdinfo by head, "#H <pid>"
 	// and head -n 1 of every task's stat and wchan, with the headers, "#V <pid>" and its environ's variables, a line each
 	// after a '=' (by sed, so none is taken for a mark; "=#A" when not allowed), "#Q <pid>" and its smaps, a part that
-	// can't be read ending in "#A" (not allowed) or "#G" (gone); "#E"). A request line is "<t or -> <m, f, h, e and s, or
-	// -> <pid>". It ends when its input closes.
+	// "#N <pid>" and its descriptors' "socket:[inode]" by grep -o, then grep -H of its network namespace's tcp, tcp6,
+	// udp, udp6, unix and netlink tables, a part that can't be read ending in "#A" (not allowed) or "#G" (gone); "#E").
+	// A request line is "<t or -> <m, f, h, e, s and n, or -> <pid>". It ends when its input closes.
 	//
 	struct WslProtocol final {
 		// the script for /bin/sh -c: one line without double quotes, so it goes through wsl.exe's command line as one
@@ -201,6 +228,15 @@ namespace WinSys {
 		[[nodiscard]] static std::optional<WslFileDescriptor> ParseFileLine(std::string_view line);
 		// a line of smaps after a region's mapping ("Rss:   36 kB", "VmFlags: rd mr"), into the region; false if it's none
 		static bool ParseRegionLine(std::string_view line, WslRegion& region);
+		// a line of grep -H of /proc/<pid>/net/{tcp,tcp6,udp,udp6,unix,netlink}; nothing for a header or another line
+		[[nodiscard]] static std::optional<WslSocket> ParseSocketLine(std::string_view line);
+		// a socket's state in words: TCP's ("Established", "Listen"...), UDP's ("Connected" or nothing), a Unix
+		// socket's ("Listening", "Connected"...); empty when it has none
+		[[nodiscard]] static PCWSTR SocketStateName(WslSocket const& socket);
+		// "TCP", "TCP6", "UDP", "UDP6", "Unix", "Netlink", "Other"
+		[[nodiscard]] static PCWSTR SocketKindName(WslSocket const& socket);
+		// a Unix socket's type: "Stream", "Datagram", "Sequenced packets"
+		[[nodiscard]] static PCWSTR UnixTypeName(uint32_t type);
 		// the request line for a frame, with threads or not, and a process's details or not
 		[[nodiscard]] static std::string RequestLine(bool threads, uint32_t pid = 0, WslDetailKind kinds = WslDetailKind::None);
 		// "Running", "Sleeping", "Disk sleep", "Zombie", "Stopped"...
