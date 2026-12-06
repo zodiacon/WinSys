@@ -1475,6 +1475,134 @@ namespace WinSys {
 		return found;
 	}
 
+	bool WslDistros::GetPorts(std::wstring const& distro, std::vector<WslPort>& ports, std::wstring& error) {
+		// one line without double quotes
+		std::wstring script = L"echo '#S'; grep -H '' /proc/net/tcp /proc/net/tcp6 /proc/net/udp /proc/net/udp6 2>/dev/null; "
+			L"for d in /proc/[0-9]*; do echo '#P' ${d#/proc/} $(cat $d/comm 2>/dev/null); ls -l $d/fd 2>/dev/null | grep -o 'socket:\\[[0-9]*\\]'; done; echo '#E'";
+		std::string output;
+		DWORD code = 0;
+		if (!RunWsl(L"-d " + distro + L" -u root --exec /bin/sh -c \"" + script + L"\"", output, code, 30000)) {
+			error = ::GetLastError() == ERROR_TIMEOUT ? L"wsl.exe didn't finish in time" : L"wsl.exe didn't run";
+			return false;
+		}
+		if (auto result = ParsePorts(output)) {
+			ports = std::move(*result);
+			return true;
+		}
+		error = DecodeWslOutput(output);
+		while (!error.empty() && (error.back() == L'\n' || error.back() == L'\r'))
+			error.pop_back();
+		if (error.empty())
+			error = L"wsl.exe failed with exit code " + std::to_wstring(code);
+		return false;
+	}
+
+	std::optional<std::vector<WslPort>> WslDistros::ParsePorts(std::string_view output) {
+		std::vector<WslSocket> sockets;
+		// inode -> the processes holding it, each once
+		std::unordered_map<uint64_t, std::vector<std::pair<uint32_t, std::wstring>>> holders;
+		uint32_t pid = 0;
+		std::wstring name;
+		bool started = false, ended = false;
+		std::string_view line;
+		while (NextLine(output, line)) {
+			if (line == "#S") {
+				started = true;
+				continue;
+			}
+			if (line == "#E") {
+				ended = true;
+				break;
+			}
+			if (!started)
+				continue;
+			if (line.starts_with("#P ")) {
+				auto rest = line.substr(3);
+				auto space = rest.find(' ');
+				pid = (uint32_t)ToNumber(rest.substr(0, space));
+				name = space == std::string_view::npos ? std::wstring() : FromUtf8(rest.substr(space + 1));
+				continue;
+			}
+			if (line.starts_with("socket:[")) {
+				auto inode = ToNumber(line.substr(8));
+				auto& list = holders[inode];
+				if (pid && std::ranges::none_of(list, [&](auto& h) { return h.first == pid; }))
+					list.emplace_back(pid, name);
+				continue;
+			}
+			if (pid == 0) {
+				if (auto s = WslProtocol::ParseSocketLine(line); s && (s->Kind == WslSocketKind::Tcp || s->Kind == WslSocketKind::Udp))
+					sockets.push_back(std::move(*s));
+			}
+		}
+		if (!started || !ended)
+			return {};
+		std::vector<WslPort> ports;
+		for (auto& s : sockets) {
+			auto it = s.Inode ? holders.find(s.Inode) : holders.end();
+			if (it == holders.end() || it->second.empty()) {
+				ports.push_back({ s, 0, {} });
+				continue;
+			}
+			for (auto& [p, n] : it->second)
+				ports.push_back({ s, p, n });
+		}
+		return ports;
+	}
+
+	bool WslDistros::ParsePortProxy(std::wstring_view name, std::wstring_view data, WslPortProxy& proxy) {
+		// "0.0.0.0/8080", "::/22", "172.20.1.2/80"; the port after the last slash
+		auto split = [](std::wstring_view text, std::wstring& address, uint32_t& port) {
+			auto slash = text.rfind(L'/');
+			if (slash == std::wstring_view::npos || slash == 0 || slash + 1 == text.size())
+				return false;
+			uint32_t value = 0;
+			for (auto c : text.substr(slash + 1)) {
+				if (c < L'0' || c > L'9')
+					return false;
+				value = value * 10 + (c - L'0');
+				if (value > 65535)
+					return false;
+			}
+			address = text.substr(0, slash);
+			port = value;
+			return true;
+		};
+		return split(name, proxy.ListenAddress, proxy.ListenPort) && split(data, proxy.ConnectAddress, proxy.ConnectPort);
+	}
+
+	std::vector<WslPortProxy> WslDistros::GetPortProxies() {
+		std::vector<WslPortProxy> proxies;
+		static const struct {
+			PCWSTR Key;
+			bool ListenV6, ConnectV6;
+		} keys[] = {
+			{ L"v4tov4", false, false }, { L"v4tov6", false, true }, { L"v6tov4", true, false }, { L"v6tov6", true, true },
+		};
+		for (auto& k : keys) {
+			HKEY hKey;
+			auto path = std::wstring(L"SYSTEM\\CurrentControlSet\\Services\\PortProxy\\") + k.Key + L"\\tcp";
+			if (::RegOpenKeyEx(HKEY_LOCAL_MACHINE, path.c_str(), 0, KEY_READ, &hKey) != ERROR_SUCCESS)
+				continue;
+			for (DWORD i = 0; ; i++) {
+				WCHAR name[256], data[256];
+				DWORD nameSize = _countof(name), dataSize = sizeof(data) - sizeof(WCHAR), type = 0;
+				if (::RegEnumValue(hKey, i, name, &nameSize, nullptr, &type, (BYTE*)data, &dataSize) != ERROR_SUCCESS)
+					break;
+				if (type != REG_SZ)
+					continue;
+				data[dataSize / sizeof(WCHAR)] = 0;
+				WslPortProxy proxy;
+				proxy.ListenV6 = k.ListenV6;
+				proxy.ConnectV6 = k.ConnectV6;
+				if (ParsePortProxy(name, data, proxy))
+					proxies.push_back(std::move(proxy));
+			}
+			::RegCloseKey(hKey);
+		}
+		return proxies;
+	}
+
 	bool WslDistros::GetUnits(std::wstring const& distro, std::vector<WslUnit>& units, std::wstring& error) {
 		// one line without double quotes; /run/systemd/system exists only when systemd is init
 		std::wstring script = L"if [ ! -d /run/systemd/system ]; then echo '#N'; exit 0; fi; echo '#S'; "

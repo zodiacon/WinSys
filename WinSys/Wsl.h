@@ -28,6 +28,14 @@ namespace WinSys {
 		[[nodiscard]] std::wstring DiskImagePath() const;
 	};
 
+	// a netsh interface portproxy rule (HKLM\SYSTEM\CurrentControlSet\Services\PortProxy): Windows listens on one
+	// address and port and connects to another, as a WSL 2 distribution's address in NAT mode
+	struct WslPortProxy {
+		std::wstring ListenAddress, ConnectAddress;	// as netsh stores them: an address, a name or "*"
+		uint32_t ListenPort{ 0 }, ConnectPort{ 0 };
+		bool ListenV6{ false }, ConnectV6{ false };	// the key: v4tov4, v4tov6, v6tov4, v6tov6
+	};
+
 	// a systemd service unit in a running distribution (WslDistros::GetUnits)
 	struct WslUnit {
 		std::wstring Name;			// "cron.service"
@@ -161,6 +169,13 @@ namespace WinSys {
 		uint32_t UnixType{ 0 };		// 1 stream, 2 datagram, 5 sequenced packets
 		bool Listening{ false };	// TCP's LISTEN; a Unix socket accepting connections
 		uint32_t NetlinkProtocol{ 0 };
+	};
+
+	// a TCP or UDP socket seen from a distribution, and a process of it holding the socket (WslDistros::GetPorts)
+	struct WslPort {
+		WslSocket Socket;
+		uint32_t Pid{ 0 };			// 0: no process of this distribution holds it (another's, WSL's own, or closing)
+		std::wstring ProcessName;	// comm
 	};
 
 	// a memory region of a process, from /proc/<pid>/smaps: its mapping, and how much of it is in memory, in bytes
@@ -361,6 +376,17 @@ namespace WinSys {
 		// paths of its maps, each once; "#E". The script's own shell is left out, and so are the maps' pseudo-paths
 		// ([heap], [stack], [vdso]...). Nothing if it isn't complete
 		[[nodiscard]] static std::optional<std::vector<WslFoundFile>> ParseFindOutput(std::string_view output, std::wstring_view text);
+		// the TCP and UDP sockets a running distribution sees (WSL 2's distributions share one network, so each sees all
+		// of them) with the processes of its own holding them, by one script as root: one entry per socket and process
+		// holding it, a socket no process of it holds once with Pid 0. false with wsl.exe's message in error
+		static bool GetPorts(std::wstring const& distro, std::vector<WslPort>& ports, std::wstring& error);
+		// the script's output: "#S", grep -H of /proc/net/{tcp,tcp6,udp,udp6}, then per process "#P <pid> <comm>" and
+		// its descriptors' "socket:[inode]"; "#E". Nothing if it isn't complete
+		[[nodiscard]] static std::optional<std::vector<WslPort>> ParsePorts(std::string_view output);
+		// the portproxy rules for TCP, from the registry (no rights needed to read them)
+		[[nodiscard]] static std::vector<WslPortProxy> GetPortProxies();
+		// a rule's registry value: name "listenaddress/port", data "connectaddress/port"; false if either isn't one
+		static bool ParsePortProxy(std::wstring_view name, std::wstring_view data, WslPortProxy& proxy);
 		// a running distribution's service units, by one script as root: the loaded ones (systemctl show --all) and the
 		// installed ones that aren't loaded (list-unit-files, without templates), by name. false with the reason in error,
 		// "systemd isn't running in this distribution" when it isn't its init
