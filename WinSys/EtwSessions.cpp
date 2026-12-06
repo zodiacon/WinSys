@@ -3,6 +3,7 @@
 #include <evntcons.h>
 #include <tdh.h>
 #include "EtwSessions.h"
+#include <algorithm>
 #include <map>
 #include <memory>
 
@@ -17,9 +18,14 @@ namespace {
 		}
 	};
 
+	struct KnownProvider {
+		std::wstring Name;
+		EtwProviderSource Source{ EtwProviderSource::None };
+	};
+
 	// the providers TDH knows, by GUID
-	std::map<GUID, std::wstring, GuidLess> ProviderNames() {
-		std::map<GUID, std::wstring, GuidLess> names;
+	std::map<GUID, KnownProvider, GuidLess> ProviderNames() {
+		std::map<GUID, KnownProvider, GuidLess> names;
 		ULONG size = 0;
 		if (::TdhEnumerateProviders(nullptr, &size) != ERROR_INSUFFICIENT_BUFFER)
 			return names;
@@ -34,7 +40,9 @@ namespace {
 				break;
 			for (ULONG i = 0; i < info->NumberOfProviders; i++) {
 				auto& p = info->TraceProviderInfoArray[i];
-				names.emplace(p.ProviderGuid, reinterpret_cast<PCWSTR>(buffer.get() + p.ProviderNameOffset));
+				// SchemaSource: 0 a manifest, 1 a MOF class
+				names.emplace(p.ProviderGuid, KnownProvider{ reinterpret_cast<PCWSTR>(buffer.get() + p.ProviderNameOffset),
+					p.SchemaSource == 0 ? EtwProviderSource::Manifest : EtwProviderSource::Mof });
 			}
 			break;
 		}
@@ -69,8 +77,8 @@ namespace {
 		return text;
 	}
 
-	// a provider's instances and the sessions that enabled each (TraceGuidQueryInfo), into the sessions by logger ID
-	void AddProvider(GUID const& guid, std::vector<EtwSession>& sessions, std::map<GUID, std::wstring, GuidLess> const& names) {
+	// a provider's instances and the sessions that enabled each (TraceGuidQueryInfo)
+	std::vector<EtwProviderInstance> QueryProvider(GUID const& guid) {
 		ULONG size = 1024;
 		std::unique_ptr<BYTE[]> buffer;
 		ULONG error = ERROR_INSUFFICIENT_BUFFER;
@@ -82,43 +90,56 @@ namespace {
 				size = needed > size ? needed : size * 2;
 		}
 		if (error != ERROR_SUCCESS)
-			return;
-		auto info = reinterpret_cast<TRACE_GUID_INFO const*>(buffer.get());
-		auto instance = reinterpret_cast<TRACE_PROVIDER_INSTANCE_INFO const*>(info + 1);
-		for (ULONG i = 0; i < info->InstanceCount; i++) {
-			auto enables = reinterpret_cast<TRACE_ENABLE_INFO const*>(instance + 1);
-			for (ULONG e = 0; e < instance->EnableCount; e++) {
-				auto& enable = enables[e];
-				if (!enable.IsEnabled)
-					continue;
-				for (auto& s : sessions) {
-					if (s.LoggerId != enable.LoggerId)
-						continue;
-					auto it = std::find_if(s.Providers.begin(), s.Providers.end(), [&](auto& p) { return p.Id == guid; });
-					if (it == s.Providers.end()) {
-						EtwSessionProvider p;
-						p.Id = guid;
-						if (auto name = names.find(guid); name != names.end())
-							p.Name = name->second;
-						p.Level = enable.Level;
-						p.MatchAnyKeyword = enable.MatchAnyKeyword;
-						p.MatchAllKeyword = enable.MatchAllKeyword;
-						s.Providers.push_back(std::move(p));
-						it = s.Providers.end() - 1;
-					}
-					if (std::find(it->Pids.begin(), it->Pids.end(), instance->Pid) == it->Pids.end())
-						it->Pids.push_back(instance->Pid);
-					break;
-				}
-			}
-			if (instance->NextOffset == 0)
-				break;
-			instance = reinterpret_cast<TRACE_PROVIDER_INSTANCE_INFO const*>(reinterpret_cast<BYTE const*>(instance) + instance->NextOffset);
-		}
+			return {};
+		return EtwSessions::ParseGuidInfo(buffer.get(), size);
+	}
+
+	void AddPid(std::vector<uint32_t>& pids, uint32_t pid) {
+		if (std::find(pids.begin(), pids.end(), pid) == pids.end())
+			pids.push_back(pid);
 	}
 }
 
+std::vector<EtwProviderInstance> EtwSessions::ParseGuidInfo(void const* buffer, size_t size) {
+	std::vector<EtwProviderInstance> instances;
+	auto bytes = static_cast<BYTE const*>(buffer);
+	if (!buffer || size < sizeof(TRACE_GUID_INFO))
+		return instances;
+	auto info = reinterpret_cast<TRACE_GUID_INFO const*>(bytes);
+	size_t offset = sizeof(TRACE_GUID_INFO);
+	for (ULONG i = 0; i < info->InstanceCount; i++) {
+		if (offset + sizeof(TRACE_PROVIDER_INSTANCE_INFO) > size)
+			break;
+		auto instance = reinterpret_cast<TRACE_PROVIDER_INSTANCE_INFO const*>(bytes + offset);
+		EtwProviderInstance result;
+		result.Pid = instance->Pid;
+		auto enables = reinterpret_cast<TRACE_ENABLE_INFO const*>(instance + 1);
+		if (offset + sizeof(TRACE_PROVIDER_INSTANCE_INFO) + size_t(instance->EnableCount) * sizeof(TRACE_ENABLE_INFO) > size)
+			break;
+		for (ULONG e = 0; e < instance->EnableCount; e++) {
+			auto& enable = enables[e];
+			if (enable.IsEnabled)
+				result.Enables.push_back({ enable.LoggerId, enable.Level, enable.MatchAnyKeyword, enable.MatchAllKeyword });
+		}
+		instances.push_back(std::move(result));
+		if (instance->NextOffset == 0)
+			break;
+		offset += instance->NextOffset;
+	}
+	return instances;
+}
+
 std::optional<std::vector<EtwSession>> EtwSessions::Enum() {
+	auto state = Read();
+	if (state.SessionsError) {
+		::SetLastError(state.SessionsError);
+		return std::nullopt;
+	}
+	return std::move(state.Sessions);
+}
+
+EtwState EtwSessions::Read() {
+	EtwState state;
 	// room for each session's name and log file after its properties
 	struct Properties {
 		EVENT_TRACE_PROPERTIES Props;
@@ -144,11 +165,11 @@ std::optional<std::vector<EtwSession>> EtwSessions::Enum() {
 			capacity = count > capacity ? count : capacity * 2;
 	}
 	if (error != ERROR_SUCCESS) {
-		::SetLastError(error);
-		return std::nullopt;
+		state.SessionsError = error;
+		count = 0;
 	}
 
-	std::vector<EtwSession> sessions;
+	auto& sessions = state.Sessions;
 	sessions.reserve(count);
 	for (ULONG i = 0; i < count; i++) {
 		auto& p = storage[i];
@@ -174,19 +195,73 @@ std::optional<std::vector<EtwSession>> EtwSessions::Enum() {
 		sessions.push_back(std::move(s));
 	}
 
-	// every registered provider, then which sessions enabled it
+	// every provider TDH knows, and every registered one with its instances and the sessions that enabled them
+	auto names = ProviderNames();
+	std::map<GUID, EtwProvider, GuidLess> providers;
+	for (auto& [guid, known] : names) {
+		auto& p = providers[guid];
+		p.Id = guid;
+		p.Name = known.Name;
+		p.Source = known.Source;
+	}
 	ULONG size = 0;
 	if (::EnumerateTraceGuidsEx(TraceGuidQueryList, nullptr, 0, nullptr, 0, &size) == ERROR_INSUFFICIENT_BUFFER && size) {
 		std::vector<GUID> guids(size / sizeof(GUID) + 16);
 		ULONG needed = 0;
 		if (::EnumerateTraceGuidsEx(TraceGuidQueryList, nullptr, 0, guids.data(), (ULONG)(guids.size() * sizeof(GUID)), &needed) == ERROR_SUCCESS) {
 			guids.resize(needed / sizeof(GUID));
-			auto names = ProviderNames();
-			for (auto& guid : guids)
-				AddProvider(guid, sessions, names);
+			for (auto& guid : guids) {
+				auto& p = providers[guid];
+				p.Id = guid;
+				for (auto& instance : QueryProvider(guid)) {
+					AddPid(p.Pids, instance.Pid);
+					for (auto& enable : instance.Enables) {
+						// the provider in the session's list (as Enum has always given them)
+						auto session = std::find_if(sessions.begin(), sessions.end(), [&](auto& s) { return s.LoggerId == enable.LoggerId; });
+						if (session != sessions.end()) {
+							auto it = std::find_if(session->Providers.begin(), session->Providers.end(), [&](auto& sp) { return sp.Id == guid; });
+							if (it == session->Providers.end()) {
+								EtwSessionProvider sp;
+								sp.Id = guid;
+								sp.Name = p.Name;
+								sp.Level = enable.Level;
+								sp.MatchAnyKeyword = enable.MatchAnyKeyword;
+								sp.MatchAllKeyword = enable.MatchAllKeyword;
+								session->Providers.push_back(std::move(sp));
+								it = session->Providers.end() - 1;
+							}
+							AddPid(it->Pids, instance.Pid);
+						}
+						// and the session in the provider's (a session that couldn't be read: by its logger ID only)
+						auto it = std::find_if(p.Sessions.begin(), p.Sessions.end(), [&](auto& ps) { return ps.LoggerId == enable.LoggerId; });
+						if (it == p.Sessions.end()) {
+							EtwProviderSession ps;
+							ps.LoggerId = enable.LoggerId;
+							if (session != sessions.end())
+								ps.Session = session->Name;
+							ps.Level = enable.Level;
+							ps.MatchAnyKeyword = enable.MatchAnyKeyword;
+							ps.MatchAllKeyword = enable.MatchAllKeyword;
+							p.Sessions.push_back(std::move(ps));
+							it = p.Sessions.end() - 1;
+						}
+						AddPid(it->Pids, instance.Pid);
+					}
+				}
+				std::sort(p.Sessions.begin(), p.Sessions.end(), [](auto& a, auto& b) { return a.LoggerId < b.LoggerId; });
+			}
 		}
 	}
-	return sessions;
+	state.Providers.reserve(providers.size());
+	for (auto& [guid, p] : providers)
+		state.Providers.push_back(std::move(p));
+	// by name, case aside; the unnamed ones last
+	std::stable_sort(state.Providers.begin(), state.Providers.end(), [](auto& a, auto& b) {
+		if (a.Name.empty() != b.Name.empty())
+			return b.Name.empty();
+		return ::_wcsicmp(a.Name.c_str(), b.Name.c_str()) < 0;
+		});
+	return state;
 }
 
 std::wstring EtwSessions::LevelName(uint8_t level) {
