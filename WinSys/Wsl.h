@@ -283,6 +283,16 @@ namespace WinSys {
 		// its threads keep theirs (Linux sets a thread's, the process's main one). false with renice's message in error
 		static bool Renice(std::wstring const& distro, uint32_t pid, int nice, std::wstring& error);
 		static constexpr int MinNice = -20, MaxNice = 19;
+		// the distributions themselves, by wsl.exe; false with its message in error (such as a name it doesn't have).
+		// Start boots one (wsl.exe -d <name> --exec /bin/true): it idles out unless something keeps it running, as a
+		// WslProcessMonitor's helper does
+		static bool Start(std::wstring const& distro, std::wstring& error);
+		// wsl.exe --terminate: its processes end, and the VM goes on for the others
+		static bool Terminate(std::wstring const& distro, std::wstring& error);
+		// wsl.exe --shutdown: every distribution and the VM
+		static bool Shutdown(std::wstring& error);
+		// wsl.exe --set-default: the one wsl.exe runs without -d
+		static bool SetDefault(std::wstring const& distro, std::wstring& error);
 	};
 
 	//

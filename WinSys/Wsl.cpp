@@ -1187,12 +1187,12 @@ namespace WinSys {
 	}
 
 	namespace {
-		// runs a command as root in the distribution (--exec: no shell); false with its output (or why) in error
-		bool RunAsRoot(std::wstring const& distro, std::wstring const& command, PCWSTR program, std::wstring& error) {
+		// runs wsl.exe with the arguments; false with its output (or why) in error
+		bool RunWslCommand(std::wstring const& arguments, PCWSTR program, std::wstring& error, DWORD timeout = 15000) {
 			std::string output;
 			DWORD code = 0;
-			if (!RunWsl(L"-d " + distro + L" -u root --exec " + command, output, code, 15000)) {
-				error = L"wsl.exe didn't run";
+			if (!RunWsl(arguments, output, code, timeout)) {
+				error = ::GetLastError() == ERROR_TIMEOUT ? L"wsl.exe didn't finish in time" : L"wsl.exe didn't run";
 				return false;
 			}
 			if (code == 0)
@@ -1204,6 +1204,28 @@ namespace WinSys {
 				error = std::wstring(program) + L" failed with exit code " + std::to_wstring(code);
 			return false;
 		}
+
+		// runs a command as root in the distribution (--exec: no shell)
+		bool RunAsRoot(std::wstring const& distro, std::wstring const& command, PCWSTR program, std::wstring& error) {
+			return RunWslCommand(L"-d " + distro + L" -u root --exec " + command, program, error);
+		}
+	}
+
+	bool WslDistros::Start(std::wstring const& distro, std::wstring& error) {
+		// a distribution boots in a few seconds, the first after the VM's start longer
+		return RunWslCommand(L"-d " + distro + L" --exec /bin/true", L"wsl.exe", error, 60000);
+	}
+
+	bool WslDistros::Terminate(std::wstring const& distro, std::wstring& error) {
+		return RunWslCommand(L"--terminate " + distro, L"wsl.exe", error, 30000);
+	}
+
+	bool WslDistros::Shutdown(std::wstring& error) {
+		return RunWslCommand(L"--shutdown", L"wsl.exe", error, 60000);
+	}
+
+	bool WslDistros::SetDefault(std::wstring const& distro, std::wstring& error) {
+		return RunWslCommand(L"--set-default " + distro, L"wsl.exe", error);
 	}
 
 	bool WslDistros::Signal(std::wstring const& distro, uint32_t pid, PCWSTR signal, std::wstring& error) {
