@@ -4,6 +4,7 @@
 #include <string>
 #include <string_view>
 #include <optional>
+#include <span>
 #include <unordered_map>
 #include <wil/resource.h>
 
@@ -222,9 +223,16 @@ namespace WinSys {
 		[[nodiscard]] static PCWSTR FileTypeName(WslFileType type);
 	};
 
+	// a signal a process can be sent: its name for kill -s, its number (x64's and ARM64's), what it asks
+	struct WslSignal {
+		PCWSTR Name;
+		int Number;
+		PCWSTR Description;
+	};
+
 	//
-	// The installed distributions and which run, and signals to a distribution's processes, through wsl.exe (a
-	// distribution that isn't running isn't started).
+	// The installed distributions and which run, and signals and nice values to a distribution's processes, through
+	// wsl.exe (a distribution that isn't running isn't started).
 	//
 	struct WslDistros final {
 		[[nodiscard]] static std::vector<WslDistro> Enum();
@@ -233,6 +241,12 @@ namespace WinSys {
 		// sends a signal (kill -s <name>: TERM, KILL...) as root in the distribution; false with wsl.exe's or kill's
 		// message in error
 		static bool Signal(std::wstring const& distro, uint32_t pid, PCWSTR signal, std::wstring& error);
+		// the signals worth offering, by number: HUP, INT, QUIT, ABRT, KILL, USR1, USR2, ALRM, TERM, CONT, STOP, TSTP, WINCH
+		[[nodiscard]] static std::span<WslSignal const> Signals();
+		// sets a process's nice value (renice -n, as root: lowering it is allowed), -20 (the highest priority) to 19;
+		// its threads keep theirs (Linux sets a thread's, the process's main one). false with renice's message in error
+		static bool Renice(std::wstring const& distro, uint32_t pid, int nice, std::wstring& error);
+		static constexpr int MinNice = -20, MaxNice = 19;
 	};
 
 	//

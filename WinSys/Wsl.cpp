@@ -950,21 +950,55 @@ namespace WinSys {
 		return names;
 	}
 
-	bool WslDistros::Signal(std::wstring const& distro, uint32_t pid, PCWSTR signal, std::wstring& error) {
-		std::string output;
-		DWORD code = 0;
-		if (!RunWsl(L"-d " + distro + L" -u root --exec kill -s " + signal + L" " + std::to_wstring(pid), output, code, 15000)) {
-			error = L"wsl.exe didn't run";
+	namespace {
+		// runs a command as root in the distribution (--exec: no shell); false with its output (or why) in error
+		bool RunAsRoot(std::wstring const& distro, std::wstring const& command, PCWSTR program, std::wstring& error) {
+			std::string output;
+			DWORD code = 0;
+			if (!RunWsl(L"-d " + distro + L" -u root --exec " + command, output, code, 15000)) {
+				error = L"wsl.exe didn't run";
+				return false;
+			}
+			if (code == 0)
+				return true;
+			error = DecodeWslOutput(output);
+			while (!error.empty() && (error.back() == L'\n' || error.back() == L'\r'))
+				error.pop_back();
+			if (error.empty())
+				error = std::wstring(program) + L" failed with exit code " + std::to_wstring(code);
 			return false;
 		}
-		if (code == 0)
-			return true;
-		error = DecodeWslOutput(output);
-		while (!error.empty() && (error.back() == L'\n' || error.back() == L'\r'))
-			error.pop_back();
-		if (error.empty())
-			error = L"kill failed with exit code " + std::to_wstring(code);
-		return false;
+	}
+
+	bool WslDistros::Signal(std::wstring const& distro, uint32_t pid, PCWSTR signal, std::wstring& error) {
+		return RunAsRoot(distro, L"kill -s " + std::wstring(signal) + L" " + std::to_wstring(pid), L"kill", error);
+	}
+
+	std::span<WslSignal const> WslDistros::Signals() {
+		static const WslSignal signals[] = {
+			{ L"HUP", 1, L"Hangup" },
+			{ L"INT", 2, L"Interrupt" },
+			{ L"QUIT", 3, L"Quit" },
+			{ L"ABRT", 6, L"Abort" },
+			{ L"KILL", 9, L"Kill" },
+			{ L"USR1", 10, L"User defined 1" },
+			{ L"USR2", 12, L"User defined 2" },
+			{ L"ALRM", 14, L"Alarm" },
+			{ L"TERM", 15, L"Terminate" },
+			{ L"CONT", 18, L"Continue" },
+			{ L"STOP", 19, L"Stop" },
+			{ L"TSTP", 20, L"Terminal stop" },
+			{ L"WINCH", 28, L"Window size changed" },
+		};
+		return signals;
+	}
+
+	bool WslDistros::Renice(std::wstring const& distro, uint32_t pid, int nice, std::wstring& error) {
+		if (nice < MinNice || nice > MaxNice) {
+			error = L"The nice value must be from -20 to 19";
+			return false;
+		}
+		return RunAsRoot(distro, L"renice -n " + std::to_wstring(nice) + L" -p " + std::to_wstring(pid), L"renice", error);
 	}
 
 	WslProcessMonitor::~WslProcessMonitor() {
