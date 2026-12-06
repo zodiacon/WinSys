@@ -204,7 +204,9 @@ namespace WinSys {
 			L"while read -r x d p; do "
 			L"echo '#F'; cat /proc/uptime; head -n 1 /proc/stat; grep -E '^(MemTotal|MemAvailable):' /proc/meminfo; "
 			L"echo '#S'; cat /proc/[0-9]*/stat 2>/dev/null; "
-			L"echo '#U'; grep -H '^Uid' /proc/[0-9]*/status 2>/dev/null; "
+			L"echo '#U'; grep -H -E '^(Uid|RssAnon|RssFile|RssShmem|VmSwap):' /proc/[0-9]*/status 2>/dev/null; "
+			L"echo '#L'; ls -ln /proc/[0-9]*/exe /proc/[0-9]*/cwd /proc/[0-9]*/ns/pid 2>/dev/null; "
+			L"echo '#O'; grep -H '^0::' /proc/[0-9]*/cgroup 2>/dev/null; "
 			L"echo '#C'; head -c 512 /proc/[0-9]*/cmdline 2>/dev/null | tr '\\0' ' '; echo; "
 			L"case $x in t) echo '#T'; head -n 1 /proc/[0-9]*/task/[0-9]*/stat 2>/dev/null;; esac; "
 			// a process's details: /dev/null makes head print its headers when there's one file to read
@@ -284,6 +286,10 @@ namespace WinSys {
 			return {};
 		p.State = (wchar_t)f[0][0];
 		p.ParentPid = (uint32_t)ToNumber(f[1]);
+		// pgrp 5, session 6, tty_nr 7
+		p.ProcessGroup = (uint32_t)ToNumber(f[2]);
+		p.Session = (uint32_t)ToNumber(f[3]);
+		p.Terminal = (uint32_t)ToSigned(f[4]);
 		p.UserTicks = ToNumber(f[11]);
 		p.SystemTicks = ToNumber(f[12]);
 		p.Threads = (uint32_t)ToNumber(f[17]);
@@ -447,8 +453,19 @@ namespace WinSys {
 	std::optional<WslFrame> WslProtocol::ParseFrame(std::string_view text, WslSystem const& system) {
 		WslFrame frame;
 		std::unordered_map<uint32_t, uint32_t> uids;
+		// /proc/<pid>/status's memory lines, its links and its cgroup, by PID
+		struct Memory {
+			uint64_t RssAnon{ 0 }, RssFile{ 0 }, RssShmem{ 0 }, Swap{ 0 };
+		};
+		std::unordered_map<uint32_t, Memory> memory;
+		struct Links {
+			std::wstring Executable, WorkingDirectory;
+			uint64_t PidNamespace{ 0 };
+		};
+		std::unordered_map<uint32_t, Links> links;
+		std::unordered_map<uint32_t, std::wstring> cgroups;
 		std::unordered_map<uint32_t, std::wstring> commandLines;
-		enum class Section { None, Header, Stat, Uid, Cmdline, Thread, Maps, Files, FileInfo, ThreadDetails, Environment, Memory } section = Section::None;
+		enum class Section { None, Header, Stat, Uid, Links, Cgroup, Cmdline, Thread, Maps, Files, FileInfo, ThreadDetails, Environment, Memory } section = Section::None;
 		std::string_view line;
 		bool ended = false, header = false;
 		uint32_t cmdlinePid = 0, threadPid = 0;
@@ -511,11 +528,11 @@ namespace WinSys {
 					frame.Details->MemoryAccess = access;
 				continue;
 			}
-			if (line == "#S" || line == "#U" || line == "#C" || line == "#T" || line == "#E") {
+			if (line == "#S" || line == "#U" || line == "#L" || line == "#O" || line == "#C" || line == "#T" || line == "#E") {
 				if (section == Section::Cmdline)
 					flushCmdline();
-				section = line == "#S" ? Section::Stat : line == "#U" ? Section::Uid : line == "#C" ? Section::Cmdline
-					: line == "#T" ? Section::Thread : Section::None;
+				section = line == "#S" ? Section::Stat : line == "#U" ? Section::Uid : line == "#L" ? Section::Links
+					: line == "#O" ? Section::Cgroup : line == "#C" ? Section::Cmdline : line == "#T" ? Section::Thread : Section::None;
 				if (line == "#T")
 					frame.HasThreads = true;
 				if (line == "#E") {
@@ -554,13 +571,57 @@ namespace WinSys {
 					break;
 				case Section::Uid:
 				{
-					// "/proc/123/status:Uid:\t1000\t1000\t1000\t1000"
-					auto colon = line.find(":Uid:");
-					if (colon != std::string_view::npos) {
-						auto f = Split(line.substr(colon + 5));
-						if (!f.empty())
-							uids[PidOfPath(line)] = (uint32_t)ToNumber(f[0]);
+					// "/proc/123/status:Uid:\t1000\t1000\t1000\t1000", "/proc/123/status:RssAnon:\t    3772 kB"
+					auto colon = line.find("/status:");
+					if (colon == std::string_view::npos)
+						break;
+					auto rest = line.substr(colon + 8);
+					auto end = rest.find(':');
+					if (end == std::string_view::npos)
+						break;
+					auto key = rest.substr(0, end);
+					auto f = Split(rest.substr(end + 1));
+					if (f.empty())
+						break;
+					auto pid = PidOfPath(line);
+					if (key == "Uid")
+						uids[pid] = (uint32_t)ToNumber(f[0]);
+					else {
+						auto& m = memory[pid];
+						auto bytes = ToNumber(f[0]) * 1024;
+						if (key == "RssAnon")
+							m.RssAnon = bytes;
+						else if (key == "RssFile")
+							m.RssFile = bytes;
+						else if (key == "RssShmem")
+							m.RssShmem = bytes;
+						else if (key == "VmSwap")
+							m.Swap = bytes;
 					}
+					break;
+				}
+				case Section::Links:
+					if (auto link = ParseLinkLine(line)) {
+						auto& l = links[link->Pid];
+						if (link->Name == "exe")
+							l.Executable = std::move(link->Target);
+						else if (link->Name == "cwd")
+							l.WorkingDirectory = std::move(link->Target);
+						else if (link->Name == "ns/pid") {
+							// "pid:[4026532235]"
+							auto& t = link->Target;
+							auto open = t.find(L'[');
+							if (open != std::wstring::npos)
+								l.PidNamespace = _wcstoui64(t.c_str() + open + 1, nullptr, 10);
+						}
+					}
+					break;
+				case Section::Cgroup:
+				{
+					// "/proc/123/cgroup:0::/init.scope"
+					auto mark = line.find(":0::");
+					if (mark != std::string_view::npos)
+						cgroups[PidOfPath(line)] = FromUtf8(line.substr(mark + 4));
 					break;
 				}
 				case Section::Cmdline:
@@ -709,8 +770,67 @@ namespace WinSys {
 			}
 			if (auto it = commandLines.find(p.Pid); it != commandLines.end())
 				p.CommandLine = std::move(it->second);
+			if (auto it = memory.find(p.Pid); it != memory.end()) {
+				p.HasMemory = true;
+				p.RssAnon = it->second.RssAnon;
+				p.RssFile = it->second.RssFile;
+				p.RssShmem = it->second.RssShmem;
+				p.Swap = it->second.Swap;
+			}
+			if (auto it = links.find(p.Pid); it != links.end()) {
+				p.Executable = std::move(it->second.Executable);
+				p.WorkingDirectory = std::move(it->second.WorkingDirectory);
+				p.PidNamespace = it->second.PidNamespace;
+			}
+			if (auto it = cgroups.find(p.Pid); it != cgroups.end())
+				p.Cgroup = std::move(it->second);
 		}
 		return frame;
+	}
+
+	std::wstring WslProtocol::TerminalName(uint32_t ttyNr) {
+		if (ttyNr == 0)
+			return L"";
+		// the kernel's new_encode_dev: major in bits 8-19, minor in bits 0-7 and 20-31
+		auto major = (ttyNr >> 8) & 0xfff;
+		auto minor = (ttyNr & 0xff) | ((ttyNr >> 12) & 0xfff00);
+		switch (major) {
+			case 4:
+				// tty0-63, then serial ports ttyS0...
+				return minor < 64 ? L"tty" + std::to_wstring(minor) : L"ttyS" + std::to_wstring(minor - 64);
+			case 5:
+				if (minor == 0)
+					return L"tty";
+				if (minor == 1)
+					return L"console";
+				break;
+			case 229:
+				// the hypervisor's console (WSL's init has hvc0)
+				return L"hvc" + std::to_wstring(minor);
+		}
+		// Unix 98 pseudo-terminals: 136-143
+		if (major >= 136 && major <= 143)
+			return L"pts/" + std::to_wstring((major - 136) * 256 + minor);
+		return std::to_wstring(major) + L":" + std::to_wstring(minor);
+	}
+
+	std::optional<WslProtocol::Link> WslProtocol::ParseLinkLine(std::string_view line) {
+		// "lrwxrwxrwx 1 0 0 0 Dec  5 15:36 /proc/1/exe -> /usr/lib/systemd/systemd"
+		if (!line.starts_with('l'))
+			return {};
+		auto path = line.find(" /proc/");
+		auto arrow = line.find(" -> ");
+		if (path == std::string_view::npos || arrow == std::string_view::npos || arrow < path)
+			return {};
+		auto file = line.substr(path + 1, arrow - path - 1);
+		Link link;
+		link.Pid = PidOfPath(file);
+		auto slash = file.find('/', 6);
+		if (link.Pid == 0 || slash == std::string_view::npos)
+			return {};
+		link.Name = std::string(file.substr(slash + 1));
+		link.Target = FromUtf8(line.substr(arrow + 4));
+		return link;
 	}
 
 	PCWSTR WslProtocol::StateName(wchar_t state) {

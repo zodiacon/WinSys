@@ -31,6 +31,21 @@ namespace WinSys {
 		int32_t Priority{ 0 }, Nice{ 0 };	// the kernel's priority (20 for nice 0; negative for real time), nice -20 to 19
 		uint32_t Processor{ 0 };	// the processor it last ran on
 		uint32_t Policy{ 0 };	// the scheduling policy (SCHED_OTHER 0, FIFO 1, RR 2, BATCH 3, IDLE 5, DEADLINE 6)
+		uint32_t ProcessGroup{ 0 }, Session{ 0 };
+		uint32_t Terminal{ 0 };	// its controlling terminal's device number (tty_nr; 0: none): WslProtocol::TerminalName
+		// the resident set's parts, from /proc/<pid>/status (a kernel thread has none: HasMemory false): anonymous (its
+		// private memory), file-backed and shared memory; and swapped out
+		bool HasMemory{ false };
+		uint64_t RssAnon{ 0 }, RssFile{ 0 }, RssShmem{ 0 }, Swap{ 0 };
+		// the links of /proc/<pid>: exe (" (deleted)" kept), cwd; empty when not read (a kernel thread, not allowed)
+		std::wstring Executable, WorkingDirectory;
+		uint64_t PidNamespace{ 0 };	// ns/pid's inode: a container's processes have their own
+		std::wstring Cgroup;	// its cgroup v2 path ("/user.slice/user-1000.slice/session-c1.scope"); empty without v2
+
+		// WSL's own: its init and what it starts (the distribution's init, plan9, SessionLeader, Relay) are /init
+		[[nodiscard]] bool IsWslInit() const {
+			return Executable == L"/init";
+		}
 
 		// the process's start as a Windows FILETIME, from the frame's uptime and the time it was read
 		[[nodiscard]] int64_t StartTime(double uptimeSeconds, int64_t readTime, uint32_t clockTicks) const;
@@ -157,7 +172,8 @@ namespace WinSys {
 	// The helper's protocol, apart from the process for the tests: a shell loop in the distribution that prints its
 	// system's constants and users once ("#K <clock ticks> <processors> <page size> <its PID>", "#P" and /etc/passwd,
 	// "#R"), then a frame for every line it reads ("#F" uptime, /proc/stat's cpu line, MemTotal and MemAvailable; "#S"
-	// every /proc/<pid>/stat; "#U" every Uid line of /proc/<pid>/status, by grep -H; "#C" every cmdline by head -c 512,
+	// every /proc/<pid>/stat; "#U" every Uid, RssAnon, RssFile, RssShmem and VmSwap line of /proc/<pid>/status, by grep -H;
+	// "#L" ls -ln of every exe, cwd and ns/pid link; "#O" every cgroup's v2 line by grep -H; "#C" every cmdline by head -c 512,
 	// with head's "==> file <==" headers and the NULs made spaces; for a request line "t", "#T" and every
 	// /proc/<pid>/task/<tid>/stat by head -n 1, with its headers; for a request line naming a process's details, "#M <pid>"
 	// and its maps, "#D <pid>", ls -l of its fd folder, "#I" and the first two lines of every fdinfo by head, "#H <pid>"
@@ -188,6 +204,16 @@ namespace WinSys {
 		[[nodiscard]] static std::string RequestLine(bool threads, uint32_t pid = 0, WslDetailKind kinds = WslDetailKind::None);
 		// "Running", "Sleeping", "Disk sleep", "Zombie", "Stopped"...
 		[[nodiscard]] static PCWSTR StateName(wchar_t state);
+		// a terminal's name from its device number: "pts/1", "tty3", "ttyS0"; empty for none
+		[[nodiscard]] static std::wstring TerminalName(uint32_t ttyNr);
+		// a link of ls -ln /proc/<pid>/<name>: its PID, its name under the process's folder ("exe", "cwd", "ns/pid") and
+		// its target; nothing if the line isn't one (a link that can't be read has no target)
+		struct Link {
+			uint32_t Pid{ 0 };
+			std::string Name;
+			std::wstring Target;
+		};
+		[[nodiscard]] static std::optional<Link> ParseLinkLine(std::string_view line);
 		// "Normal", "FIFO", "Round Robin", "Batch", "Idle", "Deadline"; the number for others
 		[[nodiscard]] static std::wstring PolicyName(uint32_t policy);
 		// a descriptor's open flags in words: "Read/Write, Append, Non-blocking, Close on exec"
