@@ -15,6 +15,30 @@ namespace WinSys {
 		std::wstring BasePath;
 		uint32_t Version{ 2 };	// 1: WSL 1 (its processes are Windows pico processes), 2: in the WSL 2 VM
 		bool Default{ false };
+		// the rest of its registry entry: its key's name (a GUID), the user wsl.exe runs as, WSL's flags (interop 1,
+		// Windows' PATH appended 2, drives mounted 4, WSL 2 8), its disk image's file name in BasePath (WSL 2), and
+		// what the installer says it is
+		std::wstring Id;
+		uint32_t DefaultUid{ 0 };
+		uint32_t Flags{ 0 };
+		std::wstring VhdFileName;
+		std::wstring Flavor, OsVersion;
+
+		// BasePath\VhdFileName without "\\?\"; empty for WSL 1 or without the value
+		[[nodiscard]] std::wstring DiskImagePath() const;
+	};
+
+	// a running distribution's details, from inside it (WslDistros::GetDetails)
+	struct WslDistroDetails {
+		std::wstring Kernel;				// /proc/sys/kernel/osrelease
+		std::wstring PrettyName, VersionId;	// /etc/os-release's PRETTY_NAME and VERSION_ID, unquoted
+		std::wstring Init;					// PID 1's name: systemd, or WSL's init
+		std::vector<std::pair<std::wstring, std::wstring>> WslConf;	// /etc/wsl.conf (ParseConfig); empty without one
+		bool HasWslConf{ false };
+		uint64_t DiskTotal{ 0 }, DiskUsed{ 0 }, DiskAvailable{ 0 };	// the root file system's, in bytes (df)
+		uint32_t Processors{ 0 };
+		uint64_t MemoryTotal{ 0 };			// bytes
+		std::wstring DefaultUser;			// DefaultUid's name in /etc/passwd
 	};
 
 	// a Linux process of a distribution, from its /proc
@@ -293,6 +317,17 @@ namespace WinSys {
 		static bool Shutdown(std::wstring& error);
 		// wsl.exe --set-default: the one wsl.exe runs without -d
 		static bool SetDefault(std::wstring const& distro, std::wstring& error);
+		// a running distribution's details, by one script as root (a distribution that isn't running would be started:
+		// the caller asks only for running ones); false with wsl.exe's message in error
+		static bool GetDetails(std::wstring const& distro, uint32_t defaultUid, WslDistroDetails& details, std::wstring& error);
+		// the script's output: "#K" kernel, "#O" os-release, "#W" wsl.conf, "#D" df's line, "#I" PID 1's name, "#C"
+		// processors, "#M" MemTotal, "#U" the user's name, "#E"; false if it isn't complete
+		static bool ParseDetails(std::string_view text, WslDistroDetails& details);
+		// an INI file as wsl.conf and .wslconfig have it: "section.key" and value, in the file's order, without comments
+		// (# and ;) and blank lines; a key before any section has no prefix
+		[[nodiscard]] static std::vector<std::pair<std::wstring, std::wstring>> ParseConfig(std::wstring_view text);
+		// %USERPROFILE%\.wslconfig's text (UTF-8); nothing if there's none
+		[[nodiscard]] static std::optional<std::wstring> ReadWslConfig();
 	};
 
 	//

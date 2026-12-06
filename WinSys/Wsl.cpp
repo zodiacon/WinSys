@@ -1154,6 +1154,22 @@ namespace WinSys {
 			if (::RegGetValue(key.get(), name, L"Version", RRF_RT_REG_DWORD, nullptr, &version, &size) == ERROR_SUCCESS)
 				distro.Version = version;
 			distro.Default = ::_wcsicmp(name, defaultId) == 0;
+			distro.Id = name;
+			DWORD value = 0;
+			size = sizeof(value);
+			if (::RegGetValue(key.get(), name, L"DefaultUid", RRF_RT_REG_DWORD, nullptr, &value, &size) == ERROR_SUCCESS)
+				distro.DefaultUid = value;
+			size = sizeof(value);
+			if (::RegGetValue(key.get(), name, L"Flags", RRF_RT_REG_DWORD, nullptr, &value, &size) == ERROR_SUCCESS)
+				distro.Flags = value;
+			auto text2 = [&](PCWSTR valueName) {
+				WCHAR buffer[MAX_PATH]{};
+				DWORD bytes = sizeof(buffer);
+				return ::RegGetValue(key.get(), name, valueName, RRF_RT_REG_SZ, nullptr, buffer, &bytes) == ERROR_SUCCESS ? std::wstring(buffer) : std::wstring();
+			};
+			distro.VhdFileName = text2(L"VhdFileName");
+			distro.Flavor = text2(L"Flavor");
+			distro.OsVersion = text2(L"OsVersion");
 			distros.push_back(std::move(distro));
 		}
 		return distros;
@@ -1226,6 +1242,164 @@ namespace WinSys {
 
 	bool WslDistros::SetDefault(std::wstring const& distro, std::wstring& error) {
 		return RunWslCommand(L"--set-default " + distro, L"wsl.exe", error);
+	}
+
+	std::wstring WslDistro::DiskImagePath() const {
+		if (Version != 2 || VhdFileName.empty() || BasePath.empty())
+			return L"";
+		auto path = BasePath;
+		if (path.starts_with(L"\\\\?\\"))
+			path.erase(0, 4);
+		if (!path.ends_with(L'\\'))
+			path += L'\\';
+		return path + VhdFileName;
+	}
+
+	bool WslDistros::GetDetails(std::wstring const& distro, uint32_t defaultUid, WslDistroDetails& details, std::wstring& error) {
+		// one line without double quotes, as the helper's script
+		auto uid = std::to_wstring(defaultUid);
+		std::wstring script = L"echo '#K'; cat /proc/sys/kernel/osrelease; echo '#O'; cat /etc/os-release 2>/dev/null; "
+			L"echo '#W'; cat /etc/wsl.conf 2>/dev/null; echo '#D'; df -kP / | tail -n 1; echo '#I'; cat /proc/1/comm; "
+			L"echo '#C'; grep -c ^processor /proc/cpuinfo; echo '#M'; head -n 1 /proc/meminfo; "
+			L"echo '#U'; grep -m 1 '^[^:]*:[^:]*:" + uid + L":' /etc/passwd | cut -d: -f1; echo '#E'";
+		std::string output;
+		DWORD code = 0;
+		if (!RunWsl(L"-d " + distro + L" -u root --exec /bin/sh -c \"" + script + L"\"", output, code, 30000)) {
+			error = L"wsl.exe didn't run";
+			return false;
+		}
+		if (ParseDetails(output, details))
+			return true;
+		error = DecodeWslOutput(output);
+		while (!error.empty() && (error.back() == L'\n' || error.back() == L'\r'))
+			error.pop_back();
+		if (error.empty())
+			error = L"wsl.exe failed with exit code " + std::to_wstring(code);
+		return false;
+	}
+
+	bool WslDistros::ParseDetails(std::string_view text, WslDistroDetails& details) {
+		enum class Section { None, Kernel, OsRelease, WslConf, Disk, Init, Processors, Memory, User } section = Section::None;
+		std::string_view line;
+		std::string wslConf;
+		bool kernel = false, ended = false;
+		auto unquote = [](std::string_view v) {
+			if (v.size() >= 2 && (v.front() == '"' || v.front() == '\'') && v.back() == v.front())
+				v = v.substr(1, v.size() - 2);
+			return FromUtf8(v);
+		};
+		while (NextLine(text, line)) {
+			if (line.size() == 2 && line[0] == '#') {
+				switch (line[1]) {
+					case 'K': section = Section::Kernel; kernel = true; continue;
+					case 'O': section = Section::OsRelease; continue;
+					case 'W': section = Section::WslConf; continue;
+					case 'D': section = Section::Disk; continue;
+					case 'I': section = Section::Init; continue;
+					case 'C': section = Section::Processors; continue;
+					case 'M': section = Section::Memory; continue;
+					case 'U': section = Section::User; continue;
+					case 'E': ended = true; section = Section::None; continue;
+				}
+			}
+			switch (section) {
+				case Section::Kernel:
+					if (details.Kernel.empty())
+						details.Kernel = FromUtf8(line);
+					break;
+				case Section::OsRelease:
+					if (line.starts_with("PRETTY_NAME="))
+						details.PrettyName = unquote(line.substr(12));
+					else if (line.starts_with("VERSION_ID="))
+						details.VersionId = unquote(line.substr(11));
+					break;
+				case Section::WslConf:
+					details.HasWslConf = true;
+					wslConf.append(line).append("\n");
+					break;
+				case Section::Disk:
+				{
+					// "/dev/sde        1055762868 4298348 997761048       1% /": 1K blocks, used, available
+					auto f = Split(line);
+					if (f.size() >= 4) {
+						details.DiskTotal = ToNumber(f[1]) * 1024;
+						details.DiskUsed = ToNumber(f[2]) * 1024;
+						details.DiskAvailable = ToNumber(f[3]) * 1024;
+					}
+					break;
+				}
+				case Section::Init:
+					if (details.Init.empty())
+						details.Init = FromUtf8(line);
+					break;
+				case Section::Processors:
+					details.Processors = (uint32_t)ToNumber(line);
+					break;
+				case Section::Memory:
+					// "MemTotal:       64595088 kB"
+					if (line.starts_with("MemTotal:")) {
+						auto f = Split(line.substr(9));
+						if (!f.empty())
+							details.MemoryTotal = ToNumber(f[0]) * 1024;
+					}
+					break;
+				case Section::User:
+					if (details.DefaultUser.empty())
+						details.DefaultUser = FromUtf8(line);
+					break;
+			}
+		}
+		if (!wslConf.empty())
+			details.WslConf = ParseConfig(FromUtf8(wslConf));
+		return kernel && ended;
+	}
+
+	std::vector<std::pair<std::wstring, std::wstring>> WslDistros::ParseConfig(std::wstring_view text) {
+		std::vector<std::pair<std::wstring, std::wstring>> values;
+		std::wstring section;
+		auto trim = [](std::wstring_view v) {
+			while (!v.empty() && (v.front() == L' ' || v.front() == L'\t'))
+				v.remove_prefix(1);
+			while (!v.empty() && (v.back() == L' ' || v.back() == L'\t' || v.back() == L'\r'))
+				v.remove_suffix(1);
+			return v;
+		};
+		while (!text.empty()) {
+			auto end = text.find(L'\n');
+			auto line = trim(text.substr(0, end));
+			text = end == std::wstring_view::npos ? std::wstring_view() : text.substr(end + 1);
+			if (line.empty() || line.front() == L'#' || line.front() == L';')
+				continue;
+			if (line.front() == L'[') {
+				auto close = line.find(L']');
+				section = std::wstring(trim(line.substr(1, close == std::wstring_view::npos ? std::wstring_view::npos : close - 1)));
+				continue;
+			}
+			auto eq = line.find(L'=');
+			if (eq == std::wstring_view::npos)
+				continue;
+			auto key = std::wstring(trim(line.substr(0, eq)));
+			values.emplace_back(section.empty() ? key : section + L"." + key, std::wstring(trim(line.substr(eq + 1))));
+		}
+		return values;
+	}
+
+	std::optional<std::wstring> WslDistros::ReadWslConfig() {
+		WCHAR profile[MAX_PATH];
+		if (!::GetEnvironmentVariable(L"USERPROFILE", profile, _countof(profile)))
+			return {};
+		wil::unique_hfile file(::CreateFile((std::wstring(profile) + L"\\.wslconfig").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+			nullptr, OPEN_EXISTING, 0, nullptr));
+		if (!file)
+			return {};
+		std::string text;
+		char buffer[4096];
+		DWORD bytes;
+		while (::ReadFile(file.get(), buffer, sizeof(buffer), &bytes, nullptr) && bytes > 0 && text.size() < 1 << 20)
+			text.append(buffer, bytes);
+		if (text.starts_with("\xEF\xBB\xBF"))
+			text.erase(0, 3);
+		return FromUtf8(text);
 	}
 
 	bool WslDistros::Signal(std::wstring const& distro, uint32_t pid, PCWSTR signal, std::wstring& error) {
