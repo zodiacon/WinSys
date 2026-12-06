@@ -208,7 +208,8 @@ namespace WinSys {
 			L"echo '#L'; ls -ln /proc/[0-9]*/exe /proc/[0-9]*/cwd /proc/[0-9]*/ns/pid 2>/dev/null; "
 			L"echo '#O'; grep -H '^0::' /proc/[0-9]*/cgroup 2>/dev/null; "
 			L"echo '#C'; head -c 512 /proc/[0-9]*/cmdline 2>/dev/null | tr '\\0' ' '; echo; "
-			L"case $x in t) echo '#T'; head -n 1 /proc/[0-9]*/task/[0-9]*/stat 2>/dev/null;; esac; "
+			L"case $x in *t*) echo '#T'; head -n 1 /proc/[0-9]*/task/[0-9]*/stat 2>/dev/null;; esac; "
+			L"case $x in *r*) echo '#Y'; grep -H -E '^(Pss|Private_Clean|Private_Dirty|Shared_Dirty|SwapPss):' /proc/[0-9]*/smaps_rollup 2>/dev/null;; esac; "
 			// a process's details: /dev/null makes head print its headers when there's one file to read
 			L"case $d in *m*) echo '#M' $p; cat /proc/$p/maps 2>/dev/null || if test -d /proc/$p; then echo '#A'; else echo '#G'; fi;; esac; "
 			L"case $d in *f*) echo '#D' $p; ls -l /proc/$p/fd 2>/dev/null || if test -d /proc/$p; then echo '#A'; else echo '#G'; fi; "
@@ -223,8 +224,71 @@ namespace WinSys {
 			L"echo '#E'; done";
 	}
 
-	std::string WslProtocol::RequestLine(bool threads, uint32_t pid, WslDetailKind kinds) {
-		std::string line = threads ? "t " : "- ";
+	std::optional<WslWindowsProcess> WslWindowsProcess::Parse(std::wstring_view imageName, std::wstring_view commandLine) {
+		auto is = [&](PCWSTR name) {
+			return imageName.size() == ::wcslen(name) && ::_wcsnicmp(imageName.data(), name, imageName.size()) == 0;
+		};
+		bool wsl = is(L"wsl.exe"), host = is(L"wslhost.exe");
+		WslWindowsProcess process;
+		process.IsVm = is(L"vmmemWSL");
+		if (!wsl && !host && !process.IsVm && !is(L"wslrelay.exe") && !is(L"wslservice.exe"))
+			return {};
+		if (!wsl && !host)
+			return process;
+		// the arguments, as the C runtime splits them (quotes grouping, no escapes needed here)
+		std::vector<std::wstring> args;
+		std::wstring arg;
+		bool quoted = false, any = false;
+		for (auto ch : commandLine) {
+			if (ch == L'"') {
+				quoted = !quoted;
+				any = true;
+			}
+			else if (!quoted && (ch == L' ' || ch == L'\t')) {
+				if (any)
+					args.push_back(std::move(arg));
+				arg.clear();
+				any = false;
+			}
+			else {
+				arg += ch;
+				any = true;
+			}
+		}
+		if (any)
+			args.push_back(std::move(arg));
+		// the first is the program, unless it's an option (wslhost.exe's start with them: wslservice.exe leaves the
+		// name out); wsl.exe's options end at its command (--exec, -e, --, or a word that isn't one)
+		for (size_t i = !args.empty() && args[0].starts_with(L'-') ? 0 : 1; i < args.size(); i++) {
+			auto& a = args[i];
+			bool more = i + 1 < args.size();
+			if (host) {
+				if (a == L"--distro-id" && more)
+					process.DistroId = args[++i];
+				continue;
+			}
+			if (a == L"-e" || a == L"--exec" || a == L"--" || !a.starts_with(L'-'))
+				break;
+			if ((a == L"-d" || a == L"--distribution") && more)
+				process.DistroName = args[++i];
+			else if (a == L"--distribution-id" && more)
+				process.DistroId = args[++i];
+			else if ((a == L"-u" || a == L"--user" || a == L"--cd" || a == L"--shell-type") && more)
+				i++;
+		}
+		return process;
+	}
+
+	WslDistro const* WslWindowsProcess::Find(std::vector<WslDistro> const& distros) const {
+		for (auto& d : distros)
+			if ((!DistroId.empty() && ::_wcsicmp(d.Id.c_str(), DistroId.c_str()) == 0)
+				|| (!DistroName.empty() && ::_wcsicmp(d.Name.c_str(), DistroName.c_str()) == 0))
+				return &d;
+		return nullptr;
+	}
+
+	std::string WslProtocol::RequestLine(bool threads, uint32_t pid, WslDetailKind kinds, bool rollup) {
+		std::string line = threads && rollup ? "tr " : threads ? "t " : rollup ? "r " : "- ";
 		std::string letters;
 		if (pid) {
 			if ((kinds & WslDetailKind::Maps) != WslDetailKind::None)
@@ -463,6 +527,10 @@ namespace WinSys {
 			uint64_t RssAnon{ 0 }, RssFile{ 0 }, RssShmem{ 0 }, Swap{ 0 };
 		};
 		std::unordered_map<uint32_t, Memory> memory;
+		struct Rollup {
+			uint64_t Pss{ 0 }, Uss{ 0 }, Dirty{ 0 }, SwapPss{ 0 };
+		};
+		std::unordered_map<uint32_t, Rollup> rollups;
 		struct Links {
 			std::wstring Executable, WorkingDirectory;
 			uint64_t PidNamespace{ 0 };
@@ -470,7 +538,7 @@ namespace WinSys {
 		std::unordered_map<uint32_t, Links> links;
 		std::unordered_map<uint32_t, std::wstring> cgroups;
 		std::unordered_map<uint32_t, std::wstring> commandLines;
-		enum class Section { None, Header, Stat, Uid, Links, Cgroup, Cmdline, Thread, Maps, Files, FileInfo, ThreadDetails, Environment, Memory, Network } section = Section::None;
+		enum class Section { None, Header, Stat, Uid, Links, Cgroup, Cmdline, Thread, Rollup, Maps, Files, FileInfo, ThreadDetails, Environment, Memory, Network } section = Section::None;
 		std::string_view line;
 		bool ended = false, header = false;
 		uint32_t cmdlinePid = 0, threadPid = 0;
@@ -540,13 +608,16 @@ namespace WinSys {
 					frame.Details->NetworkAccess = access;
 				continue;
 			}
-			if (line == "#S" || line == "#U" || line == "#L" || line == "#O" || line == "#C" || line == "#T" || line == "#E") {
+			if (line == "#S" || line == "#U" || line == "#L" || line == "#O" || line == "#C" || line == "#T" || line == "#Y" || line == "#E") {
 				if (section == Section::Cmdline)
 					flushCmdline();
 				section = line == "#S" ? Section::Stat : line == "#U" ? Section::Uid : line == "#L" ? Section::Links
-					: line == "#O" ? Section::Cgroup : line == "#C" ? Section::Cmdline : line == "#T" ? Section::Thread : Section::None;
+					: line == "#O" ? Section::Cgroup : line == "#C" ? Section::Cmdline : line == "#T" ? Section::Thread
+					: line == "#Y" ? Section::Rollup : Section::None;
 				if (line == "#T")
 					frame.HasThreads = true;
+				if (line == "#Y")
+					frame.HasRollup = true;
 				if (line == "#E") {
 					ended = true;
 					break;
@@ -658,6 +729,35 @@ namespace WinSys {
 						threadPid = 0;
 					}
 					break;
+				case Section::Rollup:
+				{
+					// "/proc/123/smaps_rollup:Pss:                7011 kB"
+					auto colon = line.find("/smaps_rollup:");
+					if (colon == std::string_view::npos)
+						break;
+					auto rest = line.substr(colon + 14);
+					auto end = rest.find(':');
+					if (end == std::string_view::npos)
+						break;
+					auto key = rest.substr(0, end);
+					auto f = Split(rest.substr(end + 1));
+					if (f.empty())
+						break;
+					auto& r = rollups[PidOfPath(line)];
+					auto bytes = ToNumber(f[0]) * 1024;
+					if (key == "Pss")
+						r.Pss = bytes;
+					else if (key == "Private_Clean" || key == "Private_Dirty") {
+						r.Uss += bytes;
+						if (key == "Private_Dirty")
+							r.Dirty += bytes;
+					}
+					else if (key == "Shared_Dirty")
+						r.Dirty += bytes;
+					else if (key == "SwapPss")
+						r.SwapPss = bytes;
+					break;
+				}
 				case Section::Maps:
 					if (auto m = ParseMapping(line))
 						frame.Details->Mappings.push_back(std::move(*m));
@@ -807,6 +907,13 @@ namespace WinSys {
 				p.RssFile = it->second.RssFile;
 				p.RssShmem = it->second.RssShmem;
 				p.Swap = it->second.Swap;
+			}
+			if (auto it = rollups.find(p.Pid); it != rollups.end()) {
+				p.HasRollup = true;
+				p.Pss = it->second.Pss;
+				p.Uss = it->second.Uss;
+				p.Dirty = it->second.Dirty;
+				p.SwapPss = it->second.SwapPss;
 			}
 			if (auto it = links.find(p.Pid); it != links.end()) {
 				p.Executable = std::move(it->second.Executable);
@@ -1867,10 +1974,10 @@ namespace WinSys {
 		return m_System;
 	}
 
-	void WslProcessMonitor::Request(bool threads, uint32_t pid, WslDetailKind kinds) {
+	void WslProcessMonitor::Request(bool threads, uint32_t pid, WslDetailKind kinds, bool rollup) {
 		if (!m_Input)
 			return;
-		auto line = WslProtocol::RequestLine(threads, pid, kinds);
+		auto line = WslProtocol::RequestLine(threads, pid, kinds, rollup);
 		DWORD written;
 		if (!::WriteFile(m_Input.get(), line.data(), (DWORD)line.size(), &written, nullptr))
 			m_Input.reset();

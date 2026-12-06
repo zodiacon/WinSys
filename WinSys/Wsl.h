@@ -28,6 +28,21 @@ namespace WinSys {
 		[[nodiscard]] std::wstring DiskImagePath() const;
 	};
 
+	// a Windows process of WSL's (wsl.exe, wslhost.exe, wslrelay.exe, wslservice.exe, vmmemWSL) and the distribution it's
+	// for, when its command line says: wsl.exe's -d or --distribution (a name) or --distribution-id, wslhost.exe's
+	// --distro-id (the registry key's name, WslDistro::Id); neither for the VM's processes and wsl.exe's other commands
+	// (--list, --shutdown...), nor for wsl.exe without one (the default distribution's, if it runs one)
+	struct WslWindowsProcess {
+		std::wstring DistroName;
+		std::wstring DistroId;	// "{fa9a7c96-...}"
+		bool IsVm{ false };		// vmmemWSL: the WSL 2 VM's memory and processors
+
+		// nothing if it isn't one of WSL's
+		[[nodiscard]] static std::optional<WslWindowsProcess> Parse(std::wstring_view imageName, std::wstring_view commandLine);
+		// the distribution among these that it's for, or null
+		[[nodiscard]] WslDistro const* Find(std::vector<WslDistro> const& distros) const;
+	};
+
 	// a netsh interface portproxy rule (HKLM\SYSTEM\CurrentControlSet\Services\PortProxy): Windows listens on one
 	// address and port and connects to another, as a WSL 2 distribution's address in NAT mode
 	struct WslPortProxy {
@@ -98,6 +113,13 @@ namespace WinSys {
 		// private memory), file-backed and shared memory; and swapped out
 		bool HasMemory{ false };
 		uint64_t RssAnon{ 0 }, RssFile{ 0 }, RssShmem{ 0 }, Swap{ 0 };
+		// from /proc/<pid>/smaps_rollup, in a frame that asked for it (WslFrame::HasRollup; a kernel thread, or another
+		// user's process when the helper isn't root, has none: HasRollup false): the proportional set size (each page
+		// shared by n processes counted 1/n: the distribution's processes add up to its memory), the unique set size
+		// (Private_Clean and Private_Dirty: what its exit would free), the dirty pages (Private_Dirty and Shared_Dirty:
+		// what's written to, so can't be dropped and read again) and the swapped out pages' proportional size
+		bool HasRollup{ false };
+		uint64_t Pss{ 0 }, Uss{ 0 }, Dirty{ 0 }, SwapPss{ 0 };
 		// the links of /proc/<pid>: exe (" (deleted)" kept), cwd; empty when not read (a kernel thread, not allowed)
 		std::wstring Executable, WorkingDirectory;
 		uint64_t PidNamespace{ 0 };	// ns/pid's inode: a container's processes have their own
@@ -258,6 +280,8 @@ namespace WinSys {
 		// the processes' threads, when the request asked for them (HasThreads)
 		bool HasThreads{ false };
 		std::vector<WslThread> Threads;
+		// the processes' smaps_rollup were read (the request asked for them): WslProcess::HasRollup
+		bool HasRollup{ false };
 		// a process's details, when the request asked for them
 		std::optional<WslDetails> Details;
 	};
@@ -268,14 +292,15 @@ namespace WinSys {
 	// "#R"), then a frame for every line it reads ("#F" uptime, /proc/stat's cpu line, MemTotal and MemAvailable; "#S"
 	// every /proc/<pid>/stat; "#U" every Uid, RssAnon, RssFile, RssShmem and VmSwap line of /proc/<pid>/status, by grep -H;
 	// "#L" ls -ln of every exe, cwd and ns/pid link; "#O" every cgroup's v2 line by grep -H; "#C" every cmdline by head -c 512,
-	// with head's "==> file <==" headers and the NULs made spaces; for a request line "t", "#T" and every
-	// /proc/<pid>/task/<tid>/stat by head -n 1, with its headers; for a request line naming a process's details, "#M <pid>"
+	// with head's "==> file <==" headers and the NULs made spaces; for a request line with "t", "#T" and every
+	// /proc/<pid>/task/<tid>/stat by head -n 1, with its headers; with "r", "#Y" and every smaps_rollup's Pss,
+	// Private_Clean, Private_Dirty, Shared_Dirty and SwapPss lines by grep -H; for a request line naming a process's details, "#M <pid>"
 	// and its maps, "#D <pid>", ls -l of its fd folder, "#I" and the first two lines of every fdinfo by head, "#H <pid>"
 	// and head -n 1 of every task's stat and wchan, with the headers, "#V <pid>" and its environ's variables, a line each
 	// after a '=' (by sed, so none is taken for a mark; "=#A" when not allowed), "#Q <pid>" and its smaps, a part that
 	// "#N <pid>" and its descriptors' "socket:[inode]" by grep -o, then grep -H of its network namespace's tcp, tcp6,
 	// udp, udp6, unix and netlink tables, a part that can't be read ending in "#A" (not allowed) or "#G" (gone); "#E").
-	// A request line is "<t or -> <m, f, h, e, s and n, or -> <pid>". It ends when its input closes.
+	// A request line is "<t and r, or -> <m, f, h, e, s and n, or -> <pid>". It ends when its input closes.
 	//
 	struct WslProtocol final {
 		// the script for /bin/sh -c: one line without double quotes, so it goes through wsl.exe's command line as one
@@ -304,8 +329,9 @@ namespace WinSys {
 		[[nodiscard]] static PCWSTR SocketKindName(WslSocket const& socket);
 		// a Unix socket's type: "Stream", "Datagram", "Sequenced packets"
 		[[nodiscard]] static PCWSTR UnixTypeName(uint32_t type);
-		// the request line for a frame, with threads or not, and a process's details or not
-		[[nodiscard]] static std::string RequestLine(bool threads, uint32_t pid = 0, WslDetailKind kinds = WslDetailKind::None);
+		// the request line for a frame, with threads or not, a process's details or not, and the processes'
+		// smaps_rollup or not
+		[[nodiscard]] static std::string RequestLine(bool threads, uint32_t pid = 0, WslDetailKind kinds = WslDetailKind::None, bool rollup = false);
 		// "Running", "Sleeping", "Disk sleep", "Zombie", "Stopped"...
 		[[nodiscard]] static PCWSTR StateName(wchar_t state);
 		// a terminal's name from its device number: "pts/1", "tty3", "ttyS0"; empty for none
@@ -430,7 +456,7 @@ namespace WinSys {
 		// the start's constants and users; nothing until the helper said them
 		[[nodiscard]] std::optional<WslSystem> GetSystem() const;
 		// asks the helper for a frame, with the processes' threads or not, and a process's details (WslFrame::Details)
-		void Request(bool threads = false, uint32_t pid = 0, WslDetailKind kinds = WslDetailKind::None);
+		void Request(bool threads = false, uint32_t pid = 0, WslDetailKind kinds = WslDetailKind::None, bool rollup = false);
 		// the last frame that arrived since the last call; nothing if none did
 		[[nodiscard]] std::optional<WslFrame> TakeFrame();
 
