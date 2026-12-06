@@ -1384,6 +1384,97 @@ namespace WinSys {
 		return values;
 	}
 
+	bool WslDistros::FindFiles(std::wstring const& distro, std::wstring_view text, std::vector<WslFoundFile>& found, std::wstring& error) {
+		// one line without double quotes; the text isn't in it: the matching is done here
+		std::wstring script = L"echo '#S' $$; for d in /proc/[0-9]*; do echo '#P' ${d#/proc/} $(cat $d/comm 2>/dev/null); "
+			L"ls -l $d/fd 2>/dev/null; echo '#X'; sed -n 's/^[^ ]* [^ ]* [^ ]* [^ ]* [^ ]* *//p' $d/maps 2>/dev/null | sort -u; done; echo '#E'";
+		std::string output;
+		DWORD code = 0;
+		if (!RunWsl(L"-d " + distro + L" -u root --exec /bin/sh -c \"" + script + L"\"", output, code, 60000)) {
+			error = ::GetLastError() == ERROR_TIMEOUT ? L"wsl.exe didn't finish in time" : L"wsl.exe didn't run";
+			return false;
+		}
+		if (auto result = ParseFindOutput(output, text)) {
+			found = std::move(*result);
+			return true;
+		}
+		error = DecodeWslOutput(output);
+		while (!error.empty() && (error.back() == L'\n' || error.back() == L'\r'))
+			error.pop_back();
+		if (error.empty())
+			error = L"wsl.exe failed with exit code " + std::to_wstring(code);
+		return false;
+	}
+
+	std::optional<std::vector<WslFoundFile>> WslDistros::ParseFindOutput(std::string_view output, std::wstring_view text) {
+		std::vector<WslFoundFile> found;
+		// case-insensitive: both lowered (paths are mostly ASCII)
+		std::wstring lowered(text);
+		::CharLowerBuffW(lowered.data(), (DWORD)lowered.size());
+		auto matches = [&](std::wstring const& path) {
+			if (lowered.empty())
+				return true;
+			std::wstring p(path);
+			::CharLowerBuffW(p.data(), (DWORD)p.size());
+			return p.find(lowered) != std::wstring::npos;
+		};
+		uint32_t self = 0, pid = 0;
+		std::wstring name;
+		bool maps = false, ended = false, started = false;
+		std::string_view line;
+		while (NextLine(output, line)) {
+			if (line.starts_with("#S ")) {
+				self = (uint32_t)ToNumber(line.substr(3));
+				started = true;
+				continue;
+			}
+			if (line.starts_with("#P ")) {
+				// "#P 302 bash": comm may hold spaces
+				auto rest = line.substr(3);
+				auto space = rest.find(' ');
+				pid = (uint32_t)ToNumber(rest.substr(0, space));
+				name = space == std::string_view::npos ? std::wstring() : FromUtf8(rest.substr(space + 1));
+				maps = false;
+				continue;
+			}
+			if (line == "#X") {
+				maps = true;
+				continue;
+			}
+			if (line == "#E") {
+				ended = true;
+				break;
+			}
+			if (pid == 0 || pid == self)
+				continue;
+			if (maps) {
+				// a file's path; not [heap], [stack], [vdso], nor anonymous memory's empty one
+				if (line.empty() || line.starts_with('['))
+					continue;
+				WslFoundFile f;
+				f.Pid = pid;
+				f.ProcessName = name;
+				f.Mapped = true;
+				f.Path = FromUtf8(line);
+				if (matches(f.Path))
+					found.push_back(std::move(f));
+			}
+			else if (auto fd = WslProtocol::ParseFileLine(line)) {
+				if (!matches(fd->Target))
+					continue;
+				WslFoundFile f;
+				f.Pid = pid;
+				f.ProcessName = name;
+				f.Fd = fd->Fd;
+				f.Path = std::move(fd->Target);
+				found.push_back(std::move(f));
+			}
+		}
+		if (!started || !ended)
+			return {};
+		return found;
+	}
+
 	std::optional<std::wstring> WslDistros::ReadWslConfig() {
 		WCHAR profile[MAX_PATH];
 		if (!::GetEnvironmentVariable(L"USERPROFILE", profile, _countof(profile)))

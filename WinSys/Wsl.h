@@ -28,6 +28,15 @@ namespace WinSys {
 		[[nodiscard]] std::wstring DiskImagePath() const;
 	};
 
+	// a process's open file or mapped file that matched a search (WslDistros::FindFiles)
+	struct WslFoundFile {
+		uint32_t Pid{ 0 };
+		std::wstring ProcessName;	// comm
+		bool Mapped{ false };		// a file in its maps (a module, a mapped data file); else a descriptor
+		uint32_t Fd{ 0 };			// a descriptor's
+		std::wstring Path;			// the descriptor's target ("socket:[123]", "/dev/pts/1"...) or the mapped file's path
+	};
+
 	// a running distribution's details, from inside it (WslDistros::GetDetails)
 	struct WslDistroDetails {
 		std::wstring Kernel;				// /proc/sys/kernel/osrelease
@@ -326,6 +335,13 @@ namespace WinSys {
 		// an INI file as wsl.conf and .wslconfig have it: "section.key" and value, in the file's order, without comments
 		// (# and ;) and blank lines; a key before any section has no prefix
 		[[nodiscard]] static std::vector<std::pair<std::wstring, std::wstring>> ParseConfig(std::wstring_view text);
+		// every process's descriptors and mapped files whose path holds the text (case-insensitive; empty: all), by one
+		// script as root in a running distribution (it would start a stopped one); false with wsl.exe's message in error
+		static bool FindFiles(std::wstring const& distro, std::wstring_view text, std::vector<WslFoundFile>& found, std::wstring& error);
+		// the script's output: "#S <its pid>", then per process "#P <pid> <comm>", ls -l of its fd folder, "#X" and the
+		// paths of its maps, each once; "#E". The script's own shell is left out, and so are the maps' pseudo-paths
+		// ([heap], [stack], [vdso]...). Nothing if it isn't complete
+		[[nodiscard]] static std::optional<std::vector<WslFoundFile>> ParseFindOutput(std::string_view output, std::wstring_view text);
 		// %USERPROFILE%\.wslconfig's text (UTF-8); nothing if there's none
 		[[nodiscard]] static std::optional<std::wstring> ReadWslConfig();
 	};
