@@ -28,6 +28,25 @@ namespace WinSys {
 		[[nodiscard]] std::wstring DiskImagePath() const;
 	};
 
+	// a systemd service unit in a running distribution (WslDistros::GetUnits)
+	struct WslUnit {
+		std::wstring Name;			// "cron.service"
+		std::wstring Description;
+		std::wstring Load;			// LoadState: loaded, not-found, masked...; empty: installed but not loaded
+		std::wstring Active;		// ActiveState: active, inactive, failed, activating, deactivating...
+		std::wstring Sub;			// SubState: running, exited, dead, failed...
+		std::wstring UnitFile;		// UnitFileState: enabled, disabled, static, masked, generated...
+		std::wstring Path;			// FragmentPath: the unit file
+		std::wstring Started;		// ExecMainStartTimestamp as systemd writes it (the distribution's time and zone)
+		uint32_t MainPid{ 0 };
+		uint64_t Memory{ 0 };		// MemoryCurrent, in bytes; 0: not known
+		uint32_t Tasks{ 0 };		// TasksCurrent; 0: not known
+	};
+
+	enum class WslUnitAction {
+		Start, Stop, Restart,
+	};
+
 	// a process's open file or mapped file that matched a search (WslDistros::FindFiles)
 	struct WslFoundFile {
 		uint32_t Pid{ 0 };
@@ -342,6 +361,18 @@ namespace WinSys {
 		// paths of its maps, each once; "#E". The script's own shell is left out, and so are the maps' pseudo-paths
 		// ([heap], [stack], [vdso]...). Nothing if it isn't complete
 		[[nodiscard]] static std::optional<std::vector<WslFoundFile>> ParseFindOutput(std::string_view output, std::wstring_view text);
+		// a running distribution's service units, by one script as root: the loaded ones (systemctl show --all) and the
+		// installed ones that aren't loaded (list-unit-files, without templates), by name. false with the reason in error,
+		// "systemd isn't running in this distribution" when it isn't its init
+		static bool GetUnits(std::wstring const& distro, std::vector<WslUnit>& units, std::wstring& error);
+		// the script's output: "#N" (no systemd), or "#S" with systemctl show's blocks (Key=Value lines, a blank line
+		// between units), "#F" with list-unit-files' lines (name, state, preset) and "#E". false if it isn't complete;
+		// systemd: false after "#N"
+		static bool ParseUnits(std::string_view text, std::vector<WslUnit>& units, bool& systemd);
+		// a unit name systemctl can be given on a command line: letters, digits and ":-_.@\", ending in ".service"
+		[[nodiscard]] static bool IsValidUnitName(std::wstring_view name);
+		// systemctl start, stop or restart as root; false with systemctl's message in error (an invalid name isn't run)
+		static bool ControlUnit(std::wstring const& distro, std::wstring const& unit, WslUnitAction action, std::wstring& error);
 		// %USERPROFILE%\.wslconfig's text (UTF-8); nothing if there's none
 		[[nodiscard]] static std::optional<std::wstring> ReadWslConfig();
 	};

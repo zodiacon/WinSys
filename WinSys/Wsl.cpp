@@ -1475,6 +1475,159 @@ namespace WinSys {
 		return found;
 	}
 
+	bool WslDistros::GetUnits(std::wstring const& distro, std::vector<WslUnit>& units, std::wstring& error) {
+		// one line without double quotes; /run/systemd/system exists only when systemd is init
+		std::wstring script = L"if [ ! -d /run/systemd/system ]; then echo '#N'; exit 0; fi; echo '#S'; "
+			L"systemctl show --type=service --all --no-pager -p Id,Description,LoadState,ActiveState,SubState,UnitFileState,"
+			L"MainPID,FragmentPath,MemoryCurrent,TasksCurrent,ExecMainStartTimestamp; echo '#F'; "
+			L"systemctl list-unit-files --type=service --no-legend --no-pager; echo '#E'";
+		std::string output;
+		DWORD code = 0;
+		if (!RunWsl(L"-d " + distro + L" -u root --exec /bin/sh -c \"" + script + L"\"", output, code, 30000)) {
+			error = ::GetLastError() == ERROR_TIMEOUT ? L"wsl.exe didn't finish in time" : L"wsl.exe didn't run";
+			return false;
+		}
+		bool systemd = true;
+		if (ParseUnits(output, units, systemd))
+			return true;
+		if (!systemd) {
+			error = L"systemd isn't running in this distribution";
+			return false;
+		}
+		error = DecodeWslOutput(output);
+		while (!error.empty() && (error.back() == L'\n' || error.back() == L'\r'))
+			error.pop_back();
+		if (error.empty())
+			error = L"wsl.exe failed with exit code " + std::to_wstring(code);
+		return false;
+	}
+
+	bool WslDistros::ParseUnits(std::string_view text, std::vector<WslUnit>& units, bool& systemd) {
+		units.clear();
+		systemd = true;
+		enum class Section { None, Show, Files } section = Section::None;
+		bool ended = false;
+		WslUnit unit;
+		auto push = [&] {
+			if (!unit.Name.empty())
+				units.push_back(std::move(unit));
+			unit = {};
+		};
+		// "[not set]", or UINT64_MAX when accounting is off
+		auto counter = [](std::string_view v) -> uint64_t {
+			if (v.empty() || v.front() < '0' || v.front() > '9')
+				return 0;
+			auto n = ToNumber(v);
+			return n == UINT64_MAX ? 0 : n;
+		};
+		std::string_view line;
+		while (NextLine(text, line)) {
+			if (line == "#N") {
+				systemd = false;
+				return false;
+			}
+			if (line == "#S") {
+				section = Section::Show;
+				continue;
+			}
+			if (line == "#F") {
+				push();
+				section = Section::Files;
+				continue;
+			}
+			if (line == "#E") {
+				push();
+				ended = true;
+				break;
+			}
+			if (section == Section::Show) {
+				if (line.empty()) {
+					push();
+					continue;
+				}
+				auto eq = line.find('=');
+				if (eq == std::string_view::npos)
+					continue;
+				auto key = line.substr(0, eq);
+				auto value = line.substr(eq + 1);
+				if (key == "Id") {
+					// the next unit's, should a blank line be missing
+					if (!unit.Name.empty())
+						push();
+					unit.Name = FromUtf8(value);
+				}
+				else if (key == "Description")
+					unit.Description = FromUtf8(value);
+				else if (key == "LoadState")
+					unit.Load = FromUtf8(value);
+				else if (key == "ActiveState")
+					unit.Active = FromUtf8(value);
+				else if (key == "SubState")
+					unit.Sub = FromUtf8(value);
+				else if (key == "UnitFileState")
+					unit.UnitFile = FromUtf8(value);
+				else if (key == "FragmentPath")
+					unit.Path = FromUtf8(value);
+				else if (key == "ExecMainStartTimestamp")
+					unit.Started = FromUtf8(value);
+				else if (key == "MainPID")
+					unit.MainPid = (uint32_t)counter(value);
+				else if (key == "MemoryCurrent")
+					unit.Memory = counter(value);
+				else if (key == "TasksCurrent")
+					unit.Tasks = (uint32_t)counter(value);
+			}
+			else if (section == Section::Files) {
+				// "ssh.service    disabled    disabled": an installed unit; the loaded ones are known already
+				auto space = line.find_first_of(" \t");
+				if (space == std::string_view::npos)
+					continue;
+				auto name = line.substr(0, space);
+				auto rest = line.substr(space);
+				auto start = rest.find_first_not_of(" \t");
+				if (start == std::string_view::npos)
+					continue;
+				rest = rest.substr(start);
+				auto state = rest.substr(0, rest.find_first_of(" \t"));
+				// a template ("getty@.service") isn't a unit until instantiated, and an alias is another name for one
+				if (name.find("@.") != std::string_view::npos || state == "alias")
+					continue;
+				auto wname = FromUtf8(name);
+				if (std::ranges::any_of(units, [&](auto& u) { return u.Name == wname; }))
+					continue;
+				WslUnit file;
+				file.Name = std::move(wname);
+				file.UnitFile = FromUtf8(state);
+				file.Active = L"inactive";
+				file.Sub = L"dead";
+				units.push_back(std::move(file));
+			}
+		}
+		if (!ended)
+			return false;
+		std::ranges::sort(units, [](auto& a, auto& b) { return ::_wcsicmp(a.Name.c_str(), b.Name.c_str()) < 0; });
+		return true;
+	}
+
+	bool WslDistros::IsValidUnitName(std::wstring_view name) {
+		constexpr std::wstring_view suffix = L".service";
+		if (name.size() <= suffix.size() || !name.ends_with(suffix) || name.front() == L'-')
+			return false;
+		return std::ranges::all_of(name, [](wchar_t c) {
+			return (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9') || std::wstring_view(L":-_.@\\").find(c) != std::wstring_view::npos;
+			});
+	}
+
+	bool WslDistros::ControlUnit(std::wstring const& distro, std::wstring const& unit, WslUnitAction action, std::wstring& error) {
+		if (!IsValidUnitName(unit)) {
+			error = L"Not a service unit's name: " + unit;
+			return false;
+		}
+		PCWSTR verb = action == WslUnitAction::Start ? L"start" : action == WslUnitAction::Stop ? L"stop" : L"restart";
+		// a unit may take a while to start or stop (systemd's own limit is 90 seconds)
+		return RunWslCommand(L"-d " + distro + L" -u root --exec systemctl --no-ask-password " + verb + L" -- " + unit, L"systemctl", error, 120000);
+	}
+
 	std::optional<std::wstring> WslDistros::ReadWslConfig() {
 		WCHAR profile[MAX_PATH];
 		if (!::GetEnvironmentVariable(L"USERPROFILE", profile, _countof(profile)))
