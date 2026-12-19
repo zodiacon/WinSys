@@ -1081,7 +1081,7 @@ namespace WinSys {
 			if (f.size() > 7) {
 				// the path is the rest of the line, and may hold spaces
 				auto path = rest.substr(f[7].data() - rest.data());
-				while (!path.empty() && (path.back() == ' ' || path.back() == ''))
+				while (!path.empty() && (path.back() == ' ' || path.back() == '\r'))
 					path.remove_suffix(1);
 				s.LocalAddress = FromUtf8(path);
 			}
