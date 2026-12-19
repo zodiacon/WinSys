@@ -1835,6 +1835,172 @@ namespace WinSys {
 		return false;
 	}
 
+	bool WslDistros::GetCgroups(std::wstring const& distro, std::vector<WslCgroupNode>& groups, std::wstring& error) {
+		// one line without double quotes; v2 is at /sys/fs/cgroup, or in its unified folder beside v1's hierarchies
+		std::wstring script = L"r=/sys/fs/cgroup; test -f $r/cgroup.controllers || r=$r/unified; "
+			L"if test ! -f $r/cgroup.controllers; then echo '#N'; exit 0; fi; cd $r; echo '#S' $$; find . -type d 2>/dev/null; "
+			L"echo '#V'; find . \\( -name cgroup.procs -o -name cgroup.events -o -name cgroup.type -o -name cgroup.controllers "
+			L"-o -name memory.current -o -name memory.peak -o -name memory.max -o -name memory.swap.current -o -name pids.current "
+			L"-o -name pids.max -o -name cpu.stat -o -name cpu.weight -o -name cpu.max \\) -exec grep -H '' {} + 2>/dev/null; "
+			L"echo '#C'; grep -H '' /proc/[0-9]*/comm 2>/dev/null; echo '#E'";
+		std::string output;
+		DWORD code = 0;
+		if (!RunWsl(L"-d " + distro + L" -u root --exec /bin/sh -c \"" + script + L"\"", output, code, 30000)) {
+			error = ::GetLastError() == ERROR_TIMEOUT ? L"wsl.exe didn't finish in time" : L"wsl.exe didn't run";
+			return false;
+		}
+		bool cgroup2 = true;
+		if (ParseCgroups(output, groups, cgroup2))
+			return true;
+		if (!cgroup2) {
+			error = L"this distribution has no cgroup v2 hierarchy";
+			return false;
+		}
+		error = DecodeWslOutput(output);
+		while (!error.empty() && (error.back() == L'\n' || error.back() == L'\r'))
+			error.pop_back();
+		if (error.empty())
+			error = L"wsl.exe failed with exit code " + std::to_wstring(code);
+		return false;
+	}
+
+	bool WslDistros::ParseCgroups(std::string_view text, std::vector<WslCgroupNode>& groups, bool& cgroup2) {
+		groups.clear();
+		cgroup2 = true;
+		static constexpr std::string_view files[] = {
+			"cgroup.procs", "cgroup.events", "cgroup.type", "cgroup.controllers", "memory.current", "memory.peak", "memory.max",
+			"memory.swap.current", "pids.current", "pids.max", "cpu.stat", "cpu.weight", "cpu.max",
+		};
+		std::unordered_map<std::string, WslCgroupNode> nodes;	// by folder ("", "/init.scope")
+		std::unordered_map<uint32_t, std::wstring> names;
+		uint32_t shell = 0;
+		enum class Section { None, Folders, Values, Names } section = Section::None;
+		bool ended = false;
+		auto limit = [](std::string_view v) -> std::optional<uint64_t> {
+			if (v.empty() || v.front() < '0' || v.front() > '9')
+				return {};	// "max"
+			return ToNumber(v);
+		};
+		std::string_view line;
+		while (NextLine(text, line)) {
+			if (line == "#N") {
+				cgroup2 = false;
+				return false;
+			}
+			if (line.starts_with("#S ")) {
+				shell = (uint32_t)ToNumber(line.substr(3));
+				section = Section::Folders;
+				continue;
+			}
+			if (line == "#V" || line == "#C") {
+				section = line == "#V" ? Section::Values : Section::Names;
+				continue;
+			}
+			if (line == "#E") {
+				ended = true;
+				break;
+			}
+			if (section == Section::Folders && line.starts_with('.'))
+				nodes.try_emplace(std::string(line.substr(1)));
+			else if (section == Section::Names) {
+				// "/proc/123/comm:cron"
+				if (auto colon = line.find("/comm:"); colon != std::string_view::npos)
+					names[PidOfPath(line)] = FromUtf8(line.substr(colon + 6));
+			}
+			else if (section == Section::Values && line.starts_with('.')) {
+				// "./system.slice/dbus-:1.2-x@0.service/cpu.stat:usage_usec 123": a folder's name may hold colons
+				std::string_view file, value;
+				size_t end = std::string_view::npos;
+				for (auto f : files)
+					for (auto at = line.find(f); at != std::string_view::npos; at = line.find(f, at + 1))
+						if (at > 0 && line[at - 1] == '/' && at + f.size() < line.size() && line[at + f.size()] == ':') {
+							if (at < end) {
+								end = at;
+								file = f;
+								value = line.substr(at + f.size() + 1);
+							}
+							break;
+						}
+				if (file.empty())
+					continue;
+				auto it = nodes.find(std::string(line.substr(1, end - 2)));
+				// a group made since the folders were listed
+				if (it == nodes.end())
+					continue;
+				auto& g = it->second;
+				auto f = Split(value);
+				if (file == "cgroup.procs") {
+					auto pid = (uint32_t)ToNumber(value);
+					// 0: a process outside the distribution's PID namespace; the kernel may list one twice
+					if (pid && pid != shell && std::ranges::find(g.Processes, pid, &WslCgroupProcess::Pid) == g.Processes.end())
+						g.Processes.push_back({ pid });
+				}
+				else if (file == "cgroup.events") {
+					if (value == "frozen 1")
+						g.Frozen = true;
+				}
+				else if (file == "cgroup.type")
+					g.Type = FromUtf8(value);
+				else if (file == "cgroup.controllers")
+					g.Controllers = FromUtf8(value);
+				else if (file == "memory.current")
+					g.Memory = ToNumber(value);
+				else if (file == "memory.peak")
+					g.PeakMemory = ToNumber(value);
+				else if (file == "memory.max")
+					g.MemoryLimit = limit(value);
+				else if (file == "memory.swap.current")
+					g.Swap = ToNumber(value);
+				else if (file == "pids.current")
+					g.Tasks = ToNumber(value);
+				else if (file == "pids.max")
+					g.TaskLimit = limit(value);
+				else if (file == "cpu.weight")
+					g.CpuWeight = (uint32_t)ToNumber(value);
+				else if (file == "cpu.stat") {
+					if (f.size() == 2 && f[0] == "usage_usec")
+						g.CpuMicroseconds = ToNumber(f[1]);
+				}
+				else if (file == "cpu.max" && f.size() == 2) {
+					// "50000 100000": microseconds in every period; "max 100000"
+					if (auto quota = limit(f[0]); quota && ToNumber(f[1]))
+						g.CpuLimit = double(*quota) / ToNumber(f[1]);
+				}
+			}
+		}
+		if (!ended || !nodes.contains(""))
+			return false;
+
+		// by path: a parent before its children
+		std::vector<std::string> folders;
+		for (auto& [folder, g] : nodes)
+			folders.push_back(folder);
+		std::ranges::sort(folders);
+		std::unordered_map<std::string, int> index;
+		for (auto& folder : folders) {
+			auto& g = nodes[folder];
+			if (!folder.empty()) {
+				auto parent = index.find(folder.substr(0, folder.rfind('/')));
+				// its parent went while the folders were listed
+				if (parent == index.end())
+					continue;
+				g.Parent = parent->second;
+			}
+			g.Path = folder.empty() ? L"/" : FromUtf8(folder);
+			std::erase_if(g.Processes, [&](auto& p) { return !names.contains(p.Pid); });
+			for (auto& p : g.Processes)
+				p.Name = names[p.Pid];
+			std::ranges::sort(g.Processes, {}, &WslCgroupProcess::Pid);
+			g.TotalProcesses = (uint32_t)g.Processes.size();
+			index[folder] = (int)groups.size();
+			groups.push_back(std::move(g));
+		}
+		// the children first
+		for (size_t i = groups.size(); i-- > 1;)
+			groups[groups[i].Parent].TotalProcesses += groups[i].TotalProcesses;
+		return true;
+	}
+
 	bool WslDistros::ParseUnits(std::string_view text, std::vector<WslUnit>& units, bool& systemd) {
 		units.clear();
 		systemd = true;

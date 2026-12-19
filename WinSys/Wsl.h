@@ -70,6 +70,30 @@ namespace WinSys {
 		Start, Stop, Restart,
 	};
 
+	struct WslCgroupProcess {
+		uint32_t Pid{ 0 };
+		std::wstring Name;			// comm
+	};
+
+	// a control group of a distribution's cgroup v2 hierarchy (WslDistros::GetCgroups); the kernel's numbers cover the
+	// groups below it too, and are 0 where its controller isn't enabled
+	struct WslCgroupNode {
+		std::wstring Path;			// "/system.slice/cron.service"; the root's "/"
+		int Parent{ -1 };			// its parent's index; -1: the root
+		std::vector<WslCgroupProcess> Processes;	// its own, by PID
+		uint32_t TotalProcesses{ 0 };	// with those of the groups below it
+		uint64_t Tasks{ 0 };		// pids.current: processes and threads
+		uint64_t Memory{ 0 }, PeakMemory{ 0 }, Swap{ 0 };	// bytes
+		uint64_t CpuMicroseconds{ 0 };	// cpu.stat's usage_usec
+		uint32_t CpuWeight{ 0 };	// its share among its siblings (100: the default)
+		// its own limits (a group above may have a lower one); nothing for "max"
+		std::optional<uint64_t> MemoryLimit, TaskLimit;
+		std::optional<double> CpuLimit;	// cpu.max, in processors: 0.5 is 50 ms in every 100
+		std::wstring Controllers;	// "cpu memory pids"
+		std::wstring Type;			// "domain", "threaded"...; empty for the hierarchy's real root
+		bool Frozen{ false };
+	};
+
 	// a process's open file or mapped file that matched a search (WslDistros::FindFiles)
 	struct WslFoundFile {
 		uint32_t Pid{ 0 };
@@ -472,6 +496,15 @@ namespace WinSys {
 		[[nodiscard]] static bool IsValidUnitName(std::wstring_view name);
 		// systemctl start, stop or restart as root; false with systemctl's message in error (an invalid name isn't run)
 		static bool ControlUnit(std::wstring const& distro, std::wstring const& unit, WslUnitAction action, std::wstring& error);
+		// a running distribution's cgroup v2 hierarchy as it sees it (its own part of the VM's, from its cgroup
+		// namespace's root), by one script as root: the root first, a parent before its children. false with the reason
+		// in error, "this distribution has no cgroup v2 hierarchy" without one
+		static bool GetCgroups(std::wstring const& distro, std::vector<WslCgroupNode>& groups, std::wstring& error);
+		// the script's output: "#N" (no cgroup v2), or "#S <its shell's pid>" with every group's folder ("./init.scope"),
+		// "#V" with grep -H of the groups' files, "#C" with grep -H of every process's comm and "#E". The shell, and
+		// processes gone by the time of "#C" (the script's own), are left out. false if it isn't complete; cgroup2:
+		// false after "#N"
+		static bool ParseCgroups(std::string_view text, std::vector<WslCgroupNode>& groups, bool& cgroup2);
 		// %USERPROFILE%\.wslconfig's text (UTF-8); nothing if there's none
 		[[nodiscard]] static std::optional<std::wstring> ReadWslConfig();
 	};
