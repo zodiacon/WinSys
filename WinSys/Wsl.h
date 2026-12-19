@@ -239,6 +239,7 @@ namespace WinSys {
 		Memory = 16,	// /proc/<pid>/smaps: WslDetails::Regions
 		Network = 32,	// its sockets: WslDetails::Sockets
 		Status = 64,	// /proc/<pid>/status and limits: WslDetails::Status and Limits
+		Namespaces = 128,	// /proc/<pid>/cgroup and ns: WslDetails::Cgroups and Namespaces
 	};
 	DEFINE_ENUM_FLAG_OPERATORS(WslDetailKind);
 
@@ -248,6 +249,20 @@ namespace WinSys {
 	// a resource limit of /proc/<pid>/limits, its values as the kernel writes them ("unlimited", or a number)
 	struct WslLimit {
 		std::wstring Name, Soft, Hard, Units;	// Units empty when the kernel gives none
+	};
+
+	// a namespace a process is in, from its /proc/<pid>/ns links
+	struct WslNamespace {
+		std::wstring Type;			// as the kernel has it: "cgroup", "ipc", "mnt", "net", "pid", "time", "user", "uts"
+		uint64_t Id{ 0 };			// its inode: processes in the same namespace have the same; 0 if it can't be read
+		uint64_t ChildrenId{ 0 };	// the one its new children will be in (pid and time only; 0 for others)
+		uint64_t InitId{ 0 };		// the distribution's PID 1's; 0 if it can't be read, and for PID 1 itself
+	};
+
+	// a process's control group, a line of /proc/<pid>/cgroup
+	struct WslCgroup {
+		std::wstring Controllers;	// a v1 hierarchy's ("cpu,cpuacct", "name=systemd"); empty for v2's single one
+		std::wstring Path;
 	};
 
 	// one process's details, answered with the frame that asked for them
@@ -268,6 +283,9 @@ namespace WinSys {
 		// /proc/<pid>/status's fields, as name and value (the value's leading tabs and spaces gone), in its order
 		std::vector<std::pair<std::wstring, std::wstring>> Status;
 		std::vector<WslLimit> Limits;			// /proc/<pid>/limits, in its order
+		WslAccess NamespacesAccess{ WslAccess::Ok };	// the namespaces' (the control groups are anyone's to read)
+		std::vector<WslNamespace> Namespaces;	// by type
+		std::vector<WslCgroup> Cgroups;			// in the kernel's order
 
 		// a status field's value; empty if it has none
 		[[nodiscard]] std::wstring GetStatus(std::wstring_view name) const;
@@ -313,8 +331,9 @@ namespace WinSys {
 	// after a '=' (by sed, so none is taken for a mark; "=#A" when not allowed), "#Q <pid>" and its smaps, a part that
 	// "#N <pid>" and its descriptors' "socket:[inode]" by grep -o, then grep -H of its network namespace's tcp, tcp6,
 	// udp, udp6, unix and netlink tables, "#J <pid>" and its status's lines after a '=' and its limits' after a '~' (by
-	// sed), a part that can't be read ending in "#A" (not allowed) or "#G" (gone); "#E").
-	// A request line is "<t and r, or -> <m, f, h, e, s, n and u, or -> <pid>". It ends when its input closes.
+	// sed), "#X <pid>" and its cgroup's lines after a '=' and ls -ln of its ns links and PID 1's, a part that can't be
+	// read ending in "#A" (not allowed) or "#G" (gone); "#E").
+	// A request line is "<t and r, or -> <m, f, h, e, s, n, u and c, or -> <pid>". It ends when its input closes.
 	//
 	struct WslProtocol final {
 		// the script for /bin/sh -c: one line without double quotes, so it goes through wsl.exe's command line as one
@@ -358,6 +377,11 @@ namespace WinSys {
 			std::wstring Target;
 		};
 		[[nodiscard]] static std::optional<Link> ParseLinkLine(std::string_view line);
+		// a namespace type in words: "Control group", "IPC", "Mount", "Network", "PID", "Time", "User", "UTS"; the type
+		// itself for one the table doesn't know
+		[[nodiscard]] static std::wstring NamespaceName(std::wstring const& type);
+		// a namespace's ID, whether it's PID 1's, and its children's when they'll be in another
+		[[nodiscard]] static std::wstring NamespaceText(WslNamespace const& ns);
 		// "Normal", "FIFO", "Round Robin", "Batch", "Idle", "Deadline"; the number for others
 		[[nodiscard]] static std::wstring PolicyName(uint32_t policy);
 		// a descriptor's open flags in words: "Read/Write, Append, Non-blocking, Close on exec"

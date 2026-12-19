@@ -79,6 +79,12 @@ namespace WinSys {
 			return (int64_t)ToNumber(name);
 		}
 
+		// "pid:[4026532235]": the inode; 0 if there's none
+		uint64_t NamespaceId(std::wstring const& target) {
+			auto open = target.find(L'[');
+			return open == std::wstring::npos ? 0 : _wcstoui64(target.c_str() + open + 1, nullptr, 10);
+		}
+
 		// a thread from its stat line (parsed as a process's)
 		WslThread ThreadOf(WslProcess&& t, uint32_t pid) {
 			WslThread thread{ t.Pid, pid, std::move(t.Name), t.State, t.UserTicks, t.SystemTicks, t.StartTicks };
@@ -222,6 +228,7 @@ namespace WinSys {
 			L"grep -H '' /proc/$p/net/tcp /proc/$p/net/tcp6 /proc/$p/net/udp /proc/$p/net/udp6 /proc/$p/net/unix /proc/$p/net/netlink 2>/dev/null; "
 			L"elif test -d /proc/$p; then echo '#A'; else echo '#G'; fi;; esac; "
 			L"case $d in *u*) echo '#J' $p; if test -d /proc/$p; then sed 's/^/=/' /proc/$p/status 2>/dev/null; sed 's/^/~/' /proc/$p/limits 2>/dev/null; else echo '#G'; fi;; esac; "
+			L"case $d in *c*) echo '#X' $p; if test -d /proc/$p; then sed 's/^/=/' /proc/$p/cgroup 2>/dev/null; ls -ln /proc/$p/ns/* /proc/1/ns/* 2>/dev/null; else echo '#G'; fi;; esac; "
 			L"echo '#E'; done";
 	}
 
@@ -306,6 +313,8 @@ namespace WinSys {
 				letters += 'n';
 			if ((kinds & WslDetailKind::Status) != WslDetailKind::None)
 				letters += 'u';
+			if ((kinds & WslDetailKind::Namespaces) != WslDetailKind::None)
+				letters += 'c';
 		}
 		if (letters.empty())
 			return line + "- 0\n";
@@ -541,7 +550,7 @@ namespace WinSys {
 		std::unordered_map<uint32_t, Links> links;
 		std::unordered_map<uint32_t, std::wstring> cgroups;
 		std::unordered_map<uint32_t, std::wstring> commandLines;
-		enum class Section { None, Header, Stat, Uid, Links, Cgroup, Cmdline, Thread, Rollup, Maps, Files, FileInfo, ThreadDetails, Environment, Memory, Network, Status } section = Section::None;
+		enum class Section { None, Header, Stat, Uid, Links, Cgroup, Cmdline, Thread, Rollup, Maps, Files, FileInfo, ThreadDetails, Environment, Memory, Network, Status, Namespaces } section = Section::None;
 		std::string limitsHeader;
 		std::string_view line;
 		bool ended = false, header = false;
@@ -556,6 +565,7 @@ namespace WinSys {
 		// the network: the process's socket inodes in its descriptors' order, and the namespace's sockets by inode
 		std::vector<uint64_t> socketInodes;
 		std::unordered_map<uint64_t, WslSocket> sockets;
+		std::unordered_map<std::wstring, uint64_t> initNamespaces;	// PID 1's, by type
 		auto details = [&](WslDetailKind kind, std::string_view rest) -> WslDetails& {
 			if (!frame.Details)
 				frame.Details.emplace().Pid = (uint32_t)ToNumber(rest);
@@ -579,7 +589,7 @@ namespace WinSys {
 				continue;
 			}
 			if (line.starts_with("#M ") || line.starts_with("#D ") || line.starts_with("#H ") || line.starts_with("#V ") || line.starts_with("#Q ")
-				|| line.starts_with("#N ") || line.starts_with("#J ")) {
+				|| line.starts_with("#N ") || line.starts_with("#J ") || line.starts_with("#X ")) {
 				if (section == Section::Cmdline)
 					flushCmdline();
 				switch (line[1]) {
@@ -589,6 +599,7 @@ namespace WinSys {
 					case 'V': details(WslDetailKind::Environment, line.substr(3)); section = Section::Environment; break;
 					case 'N': details(WslDetailKind::Network, line.substr(3)); section = Section::Network; break;
 					case 'J': details(WslDetailKind::Status, line.substr(3)); section = Section::Status; break;
+					case 'X': details(WslDetailKind::Namespaces, line.substr(3)); section = Section::Namespaces; break;
 					default: details(WslDetailKind::Memory, line.substr(3)); section = Section::Memory; break;
 				}
 				continue;
@@ -613,6 +624,8 @@ namespace WinSys {
 					frame.Details->NetworkAccess = access;
 				else if (section == Section::Status)
 					frame.Details->StatusAccess = access;
+				else if (section == Section::Namespaces)
+					frame.Details->NamespacesAccess = access;
 				continue;
 			}
 			if (line == "#S" || line == "#U" || line == "#L" || line == "#O" || line == "#C" || line == "#T" || line == "#Y" || line == "#E") {
@@ -699,11 +712,36 @@ namespace WinSys {
 							l.WorkingDirectory = std::move(link->Target);
 						else if (link->Name == "ns/pid") {
 							// "pid:[4026532235]"
-							auto& t = link->Target;
-							auto open = t.find(L'[');
-							if (open != std::wstring::npos)
-								l.PidNamespace = _wcstoui64(t.c_str() + open + 1, nullptr, 10);
+							l.PidNamespace = NamespaceId(link->Target);
 						}
+					}
+					break;
+				case Section::Namespaces:
+					// "=0::/init.scope" or "=4:cpu,cpuacct:/" (v1's), then the links, the process's and PID 1's
+					if (line.starts_with('=')) {
+						auto first = line.find(':');
+						auto second = first == std::string_view::npos ? first : line.find(':', first + 1);
+						if (second != std::string_view::npos)
+							frame.Details->Cgroups.push_back({ FromUtf8(line.substr(first + 1, second - first - 1)), FromUtf8(line.substr(second + 1)) });
+					}
+					else if (auto link = ParseLinkLine(line); link && link->Name.starts_with("ns/")) {
+						auto type = FromUtf8(std::string_view(link->Name).substr(3));
+						auto id = NamespaceId(link->Target);
+						auto children = type.ends_with(L"_for_children");
+						if (children)
+							type.resize(type.size() - 13);
+						if (link->Pid == frame.Details->Pid) {
+							// PID 1's own come twice
+							auto& all = frame.Details->Namespaces;
+							auto it = std::ranges::find(all, type, &WslNamespace::Type);
+							if (it == all.end()) {
+								all.push_back({ type });
+								it = all.end() - 1;
+							}
+							(children ? it->ChildrenId : it->Id) = id;
+						}
+						else if (!children)
+							initNamespaces[type] = id;
 					}
 					break;
 				case Section::Cgroup:
@@ -916,6 +954,13 @@ namespace WinSys {
 					d.Sockets.push_back(std::move(other));
 				}
 			}
+			std::ranges::sort(d.Namespaces, {}, &WslNamespace::Type);
+			for (auto& ns : d.Namespaces)
+				if (auto it = initNamespaces.find(ns.Type); it != initNamespaces.end())
+					ns.InitId = it->second;
+			// its links have no target for another user (a zombie still has some)
+			if ((d.Kinds & WslDetailKind::Namespaces) != WslDetailKind::None && d.NamespacesAccess == WslAccess::Ok && d.Namespaces.empty())
+				d.NamespacesAccess = WslAccess::Denied;
 			// no thread at all: the process exited
 			if ((d.Kinds & WslDetailKind::Threads) != WslDetailKind::None && d.Threads.empty())
 				d.ThreadsAccess = WslAccess::Gone;
@@ -1201,6 +1246,32 @@ namespace WinSys {
 		link.Name = std::string(file.substr(slash + 1));
 		link.Target = FromUtf8(line.substr(arrow + 4));
 		return link;
+	}
+
+	std::wstring WslProtocol::NamespaceName(std::wstring const& type) {
+		static const struct {
+			PCWSTR Type, Name;
+		} names[] = {
+			{ L"cgroup", L"Control group" }, { L"ipc", L"IPC" }, { L"mnt", L"Mount" }, { L"net", L"Network" },
+			{ L"pid", L"PID" }, { L"time", L"Time" }, { L"user", L"User" }, { L"uts", L"UTS" },
+		};
+		for (auto& n : names)
+			if (type == n.Type)
+				return n.Name;
+		return type;
+	}
+
+	std::wstring WslProtocol::NamespaceText(WslNamespace const& ns) {
+		std::wstring text;
+		if (ns.Id) {
+			text = std::to_wstring(ns.Id);
+			if (ns.InitId)
+				text += ns.Id == ns.InitId ? L" (same as PID 1's)" : L" (not PID 1's)";
+		}
+		// unshare or setns moves only the children to be, until the first one
+		if (ns.ChildrenId && ns.ChildrenId != ns.Id)
+			text += (text.empty() ? L"new children: " : L", new children: ") + std::to_wstring(ns.ChildrenId);
+		return text;
 	}
 
 	PCWSTR WslProtocol::StateName(wchar_t state) {
