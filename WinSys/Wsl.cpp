@@ -2001,6 +2001,170 @@ namespace WinSys {
 		return true;
 	}
 
+	WslNamespaceProcess const* WslPidNamespace::GetInit() const {
+		auto it = std::ranges::find_if(Processes, [&](auto& p) { return p.Pids.size() == Level + 1 && p.Pids.back() == 1; });
+		return it == Processes.end() ? nullptr : &*it;
+	}
+
+	bool WslDistros::GetPidNamespaces(std::wstring const& distro, std::vector<WslPidNamespace>& namespaces, std::wstring& error) {
+		// one line without double quotes
+		std::wstring script = L"echo '#S' $$; lsns -t pid -n -r -o NS,PNS 2>/dev/null; echo '#L'; ls -ln /proc/[0-9]*/ns/pid 2>/dev/null; "
+			L"echo '#V'; grep -H -e ^Name: -e ^PPid: -e ^NSpid: /proc/[0-9]*/status 2>/dev/null; "
+			L"echo '#C'; head -c 512 /proc/[0-9]*/cmdline 2>/dev/null | tr '\\0' ' '; echo; echo '#E'";
+		std::string output;
+		DWORD code = 0;
+		if (!RunWsl(L"-d " + distro + L" -u root --exec /bin/sh -c \"" + script + L"\"", output, code, 30000)) {
+			error = ::GetLastError() == ERROR_TIMEOUT ? L"wsl.exe didn't finish in time" : L"wsl.exe didn't run";
+			return false;
+		}
+		if (ParsePidNamespaces(output, namespaces))
+			return true;
+		error = DecodeWslOutput(output);
+		while (!error.empty() && (error.back() == L'\n' || error.back() == L'\r'))
+			error.pop_back();
+		if (error.empty())
+			error = L"wsl.exe failed with exit code " + std::to_wstring(code);
+		return false;
+	}
+
+	bool WslDistros::ParsePidNamespaces(std::string_view text, std::vector<WslPidNamespace>& namespaces) {
+		namespaces.clear();
+		struct Info {
+			uint64_t Namespace{ 0 };
+			uint32_t ParentPid{ 0 };
+			WslNamespaceProcess Process;
+		};
+		std::unordered_map<uint32_t, Info> processes;
+		std::unordered_map<uint64_t, uint64_t> parents;	// lsns's
+		uint32_t shell = 0, cmdlinePid = 0;
+		enum class Section { None, Parents, Links, Values, Cmdlines } section = Section::None;
+		bool ended = false;
+		std::string_view line;
+		while (NextLine(text, line)) {
+			if (line.starts_with("#S ") && section == Section::None) {
+				shell = (uint32_t)ToNumber(line.substr(3));
+				section = Section::Parents;
+				continue;
+			}
+			if (line == "#L" || line == "#V" || line == "#C") {
+				section = line == "#L" ? Section::Links : line == "#V" ? Section::Values : Section::Cmdlines;
+				continue;
+			}
+			if (line == "#E") {
+				ended = true;
+				break;
+			}
+			switch (section) {
+				case Section::Parents:
+					// "4026532284 4026532409"; 0: none it can see
+					if (auto f = Split(line); f.size() == 2)
+						if (auto id = ToNumber(f[0]), parent = ToNumber(f[1]); id && parent)
+							parents[id] = parent;
+					break;
+				case Section::Links:
+					if (auto link = WslProtocol::ParseLinkLine(line); link && link->Name == "ns/pid")
+						processes[link->Pid].Namespace = NamespaceId(link->Target);
+					break;
+				case Section::Values:
+				{
+					// "/proc/123/status:NSpid:\t123\t7\t1"
+					auto colon = line.find("/status:");
+					auto it = processes.find(PidOfPath(line));
+					if (colon == std::string_view::npos || it == processes.end())
+						break;
+					auto value = line.substr(colon + 8);
+					auto& info = it->second;
+					if (value.starts_with("Name:\t"))
+						info.Process.Name = FromUtf8(value.substr(6));
+					else if (value.starts_with("PPid:\t"))
+						info.ParentPid = (uint32_t)ToNumber(value.substr(6));
+					else if (value.starts_with("NSpid:"))
+						for (auto pid : Split(value.substr(6)))
+							info.Process.Pids.push_back((uint32_t)ToNumber(pid));
+					break;
+				}
+				case Section::Cmdlines:
+					if (auto file = HeadFile(line); file.starts_with("/proc/"))
+						cmdlinePid = PidOfPath(file);
+					else if (auto it = processes.find(cmdlinePid); it != processes.end() && !line.empty()) {
+						// an argument may have line breaks
+						auto& command = it->second.Process.CommandLine;
+						command += (command.empty() ? L"" : L" ") + FromUtf8(line);
+					}
+					break;
+			}
+		}
+		auto init = processes.find(1);
+		if (!ended || init == processes.end() || init->second.Namespace == 0)
+			return false;
+		auto root = init->second.Namespace;
+
+		std::unordered_map<uint64_t, WslPidNamespace> nodes;
+		for (auto& [pid, info] : processes) {
+			// gone between the links and the values, or the script's own
+			if (info.Namespace == 0 || info.Process.Pids.empty() || pid == shell || info.ParentPid == shell)
+				continue;
+			auto& command = info.Process.CommandLine;
+			while (!command.empty() && command.back() == L' ')
+				command.pop_back();
+			auto& n = nodes[info.Namespace];
+			n.Id = info.Namespace;
+			n.Level = (uint32_t)info.Process.Pids.size() - 1;
+			n.Processes.push_back(info.Process);
+		}
+		nodes[root].Id = root;
+		nodes[root].Level = 0;
+
+		// by level: a parent before its children
+		for (auto& [id, n] : nodes) {
+			std::ranges::sort(n.Processes, {}, [](auto& p) { return p.Pids[0]; });
+			namespaces.push_back(std::move(n));
+		}
+		std::ranges::sort(namespaces, [](auto& a, auto& b) { return a.Level != b.Level ? a.Level < b.Level : a.Id < b.Id; });
+		auto indexOf = [&](uint64_t id) {
+			auto it = std::ranges::find(namespaces, id, &WslPidNamespace::Id);
+			return it == namespaces.end() ? -1 : int(it - namespaces.begin());
+		};
+		for (auto& n : namespaces) {
+			if (n.Id == root)
+				continue;
+			if (auto it = parents.find(n.Id); it != parents.end())
+				if (auto index = indexOf(it->second); index >= 0 && namespaces[index].Level < n.Level) {
+					n.Parent = index;
+					continue;
+				}
+			// those at the level above
+			std::vector<int> above;
+			for (int i = 0; i < (int)namespaces.size(); i++)
+				if (namespaces[i].Level + 1 == n.Level)
+					above.push_back(i);
+			n.Parent = above.empty() ? 0 : above[0];
+			if (above.size() == 1)
+				continue;
+			n.ParentGuessed = true;
+			// the first ancestor of its PID 1 (or of any of its processes) that's outside: whoever made it, unless that exited
+			auto first = n.GetInit();
+			auto pid = first ? first->Pids[0] : n.Processes[0].Pids[0];
+			for (size_t steps = 0; steps < processes.size(); steps++) {
+				auto it = processes.find(pid);
+				if (it == processes.end())
+					break;
+				if (auto index = indexOf(it->second.Namespace); index >= 0 && namespaces[index].Level < n.Level) {
+					if (namespaces[index].Level + 1 == n.Level)
+						n.Parent = index;
+					break;
+				}
+				pid = it->second.ParentPid;
+			}
+		}
+		for (auto& n : namespaces)
+			n.TotalProcesses = (uint32_t)n.Processes.size();
+		// the children first
+		for (size_t i = namespaces.size(); i-- > 1;)
+			namespaces[namespaces[i].Parent].TotalProcesses += namespaces[i].TotalProcesses;
+		return true;
+	}
+
 	bool WslDistros::ParseUnits(std::string_view text, std::vector<WslUnit>& units, bool& systemd) {
 		units.clear();
 		systemd = true;

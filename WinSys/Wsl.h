@@ -94,6 +94,25 @@ namespace WinSys {
 		bool Frozen{ false };
 	};
 
+	// a process of a PID namespace (WslPidNamespace)
+	struct WslNamespaceProcess {
+		std::vector<uint32_t> Pids;	// its PID in every namespace it's visible in: the distribution's first, its own last
+		std::wstring Name, CommandLine;	// comm; the command line's start, empty for a kernel thread
+	};
+
+	// a PID namespace of a distribution (WslDistros::GetPidNamespaces)
+	struct WslPidNamespace {
+		uint64_t Id{ 0 };			// its inode, as in "pid:[4026532235]"
+		int Parent{ -1 };			// its parent's index; -1: the distribution's own, the root
+		// the parent is the likely one: lsns couldn't tell it, and more than one namespace was at the level above
+		bool ParentGuessed{ false };
+		uint32_t Level{ 0 };		// 0: the distribution's own
+		std::vector<WslNamespaceProcess> Processes;	// its own, by PID
+		uint32_t TotalProcesses{ 0 };	// with those of the namespaces below it
+		// its PID 1, which takes the whole namespace along when it ends; nullptr if it was gone when read
+		[[nodiscard]] WslNamespaceProcess const* GetInit() const;
+	};
+
 	// a process's open file or mapped file that matched a search (WslDistros::FindFiles)
 	struct WslFoundFile {
 		uint32_t Pid{ 0 };
@@ -505,6 +524,16 @@ namespace WinSys {
 		// processes gone by the time of "#C" (the script's own), are left out. false if it isn't complete; cgroup2:
 		// false after "#N"
 		static bool ParseCgroups(std::string_view text, std::vector<WslCgroupNode>& groups, bool& cgroup2);
+		// a running distribution's PID namespaces with processes, by one script as root: its own first (what it sees; the
+		// VM's, above it, is hidden from it), a parent before its children. The parents are lsns's (the kernel only tells
+		// them by an ioctl), else worked out (see ParsePidNamespaces). false with the reason in error
+		static bool GetPidNamespaces(std::wstring const& distro, std::vector<WslPidNamespace>& namespaces, std::wstring& error);
+		// the script's output: "#S <its shell's pid>" with lsns's NS and PNS columns (nothing from an lsns without PNS, or
+		// none), "#L" with ls -ln of every process's ns/pid, "#V" with grep -H of their Name, PPid and NSpid, "#C" with
+		// head's cmdlines and "#E". The shell and its children are left out. Without lsns's, a namespace's parent is the one
+		// at the level above (NSpid has a PID for every level), of several the one its processes' ancestors are in, else the
+		// first (ParentGuessed). false if the output isn't complete
+		static bool ParsePidNamespaces(std::string_view text, std::vector<WslPidNamespace>& namespaces);
 		// %USERPROFILE%\.wslconfig's text (UTF-8); nothing if there's none
 		[[nodiscard]] static std::optional<std::wstring> ReadWslConfig();
 	};
