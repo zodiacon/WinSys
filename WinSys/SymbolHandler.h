@@ -12,6 +12,16 @@ namespace WinSys {
 		bool Is32Bit;	// a WOW64 thread's 32-bit frame (they follow its native frames)
 	};
 
+	// a copy of part of a thread's stack, which a stack walk reads instead of the process
+	struct StackCopy {
+		uint64_t Base;
+		std::vector<uint8_t> Bytes;
+
+		// false (nothing copied) if any of the range is outside the copy. The walk asks for whatever addresses it finds
+		// on the stack, up to the last ones (-1), so the range's end may wrap around
+		bool Read(uint64_t address, void* buffer, size_t size) const;
+	};
+
 	enum class ModuleSymbolsKind {
 		NotLoaded,	// not looked for yet (deferred loads: an address in it hasn't been resolved)
 		None,		// no symbols found: addresses show as module+offset

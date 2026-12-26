@@ -30,17 +30,12 @@ namespace {
 	}
 
 	// the stack copies the walk reads from instead of the process (the one DbgHelp thread walks one stack at a time)
-	struct StackCopy {
-		uint64_t Base;
-		std::vector<BYTE> Bytes;
-	};
 	thread_local std::vector<StackCopy> const* t_Stacks;
 
 	BOOL CALLBACK ReadMemory(HANDLE hProcess, DWORD64 address, PVOID buffer, DWORD size, LPDWORD read) {
 		if (t_Stacks)
 			for (auto& copy : *t_Stacks)
-				if (address >= copy.Base && address + size <= copy.Base + copy.Bytes.size()) {
-					memcpy(buffer, copy.Bytes.data() + (address - copy.Base), size);
+				if (copy.Read(address, buffer, size)) {
 					*read = size;
 					return TRUE;
 				}
@@ -85,6 +80,17 @@ namespace {
 		}
 		return text;
 	}
+}
+
+bool StackCopy::Read(uint64_t address, void* buffer, size_t size) const {
+	// compared as offsets, which can't wrap around as the range's end can
+	if (address < Base)
+		return false;
+	auto offset = address - Base;
+	if (offset > Bytes.size() || size > Bytes.size() - offset)
+		return false;
+	memcpy(buffer, Bytes.data() + offset, size);
+	return true;
 }
 
 void SymbolHandler::SetOptions() {
